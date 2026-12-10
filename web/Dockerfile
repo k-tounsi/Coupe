@@ -1,7 +1,13 @@
 FROM nginx:1.27-alpine
 
 COPY nginx.conf /etc/nginx/conf.d/default.conf
-COPY --chmod=0644 index.html styles.css app.js manifest.webmanifest sw.js /usr/share/nginx/html/
-COPY --chmod=0644 sage-logo.png sage-watermark.png sage-favicon.png /usr/share/nginx/html/
-COPY --chmod=u=rwX,go=rX guides /usr/share/nginx/html/guides
+COPY index.html /usr/share/nginx/html/index.html
+COPY styles.css /usr/share/nginx/html/styles.css
+COPY app.js /usr/share/nginx/html/app.js
+COPY manifest.webmanifest /usr/share/nginx/html/manifest.webmanifest
+COPY sw.js /usr/share/nginx/html/sw.js
+COPY sage-logo.png sage-watermark.png sage-favicon.png /usr/share/nginx/html/
+COPY guides /usr/share/nginx/html/guides
 COPY certs /etc/nginx/certs
+
+RUN chmod -R a+rX /usr/share/nginx/html
