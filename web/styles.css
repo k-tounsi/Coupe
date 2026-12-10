@@ -969,7 +969,7 @@ th { color: #64748b; font-size: 12px; text-transform: uppercase; }
 .admin-screen-card h2 { margin: 0 0 3px; }
 .admin-screen-card .section-description { margin: 0; }
 .referentiel-toolbar { align-items: center; }
-.referentiel-toolbar-actions { display: flex; align-items: center; gap: 10px; }
+.referentiel-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .referentiel-search { display: grid; gap: 4px; min-width: min(360px, 32vw); }
 .referentiel-search span { color: #64748b; font-size: 10px; text-transform: uppercase; }
 .referentiel-search input {
@@ -1245,6 +1245,13 @@ th { color: #64748b; font-size: 12px; text-transform: uppercase; }
 .threshold-badge.critical { background: #fee2e2; color: #991b1b; }
 .threshold-badge.warning { background: #ffedd5; color: #9a3412; }
 .reference-code { color: #166534; font-family: ui-monospace, monospace; }
+.reference-barcode {
+  display: block;
+  max-width: none;
+  margin-top: 4px;
+  background: #fff;
+}
+.reference-barcode-status { display: block; color: #64748b; }
 .scan-card { max-width: 820px; margin: 30px auto; }
 .scan-card form { max-width: 620px; margin: 16px auto; }
 #scan-input { min-height: 64px; font-size: 24px; font-weight: 800; text-align: center; }

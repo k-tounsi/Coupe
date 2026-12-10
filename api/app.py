@@ -11,20 +11,24 @@ import struct
 import subprocess
 import tempfile
 import shutil
+from base64 import b64encode
 from datetime import datetime, timezone
 from functools import wraps
 from uuid import uuid4
+from xml.sax.saxutils import escape
 
 import bcrypt
 import psycopg
 from flask import Flask, jsonify, request, send_file
 from psycopg.rows import dict_row
 from openpyxl import Workbook, load_workbook
-from reportlab.graphics.barcode import code128
+from reportlab.graphics.barcode import code128, createBarcodeDrawing
 from reportlab.lib.colors import black, red, HexColor
-from reportlab.lib.pagesizes import landscape
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
+from reportlab.platypus import KeepInFrame, PageBreak, Paragraph, SimpleDocTemplate, Table
 from pptx import Presentation
 from pptx.chart.data import ChartData
 from pptx.dml.color import RGBColor
@@ -3017,20 +3021,91 @@ def import_referentiel(user):
     })
 
 
-@app.get("/api/admin/referentiel/export")
-@require_admin
-def export_referentiel(user):
+def get_referentiel_rows():
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT projet, version, coiffe, reference, designation,
+                SELECT id, projet, version, coiffe, reference, designation,
                        conditionnement_std, seuil_critique, seuil_alerte
                 FROM articles_referentiel
                 ORDER BY projet, version, coiffe, reference
                 """
             )
-            rows = cur.fetchall()
+            return cur.fetchall()
+
+
+def reference_barcode(reference, width, height):
+    if not reference or not all(" " <= char <= "~" for char in reference):
+        return None
+    return createBarcodeDrawing(
+        "Code128", value=reference, width=width, height=height, quiet=True, humanReadable=False
+    )
+
+
+@app.get("/api/admin/referentiel/export.pdf")
+@require_admin
+def export_referentiel_pdf(user):
+    fields = (
+        "projet", "version", "coiffe", "reference", "designation",
+        "conditionnement_std", "seuil_critique", "seuil_alerte",
+    )
+    headers = [
+        "Projet", "Version", "Coiffe", "Référence", "Désignation",
+        "Cond. std", "Seuil crit.", "Seuil alerte", "Code-barres",
+    ]
+    body_style = ParagraphStyle("Referentiel", fontSize=8, leading=10)
+    title_style = ParagraphStyle(
+        "ReferentielTitre", fontName="Helvetica-Bold", fontSize=16, leading=20, spaceAfter=10
+    )
+    rows = get_referentiel_rows()
+    rows_per_page = 5
+    col_widths = [43, 54, 69, 79, 118, 43, 47, 52, 280]
+    table_style = [
+        ("BACKGROUND", (0, 0), (-1, 0), HexColor("#dcfce7")),
+        ("ROWBACKGROUNDS", (0, 1), (-2, -1), [HexColor("#ffffff"), HexColor("#f8fafc")]),
+        ("BACKGROUND", (-1, 1), (-1, -1), HexColor("#ffffff")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ALIGN", (-1, 1), (-1, -1), "CENTER"),
+        ("LINEBELOW", (0, 0), (-1, -1), 0.5, HexColor("#d5deea")),
+    ]
+    story = []
+    for start in range(0, len(rows), rows_per_page):
+        if start:
+            story.append(PageBreak())
+        story.append(Paragraph(f"Référentiel découpe ({len(rows)})", title_style))
+        table_data = [[Paragraph(header, body_style) for header in headers]]
+        for row in rows[start:start + rows_per_page]:
+            cells = []
+            for field, width in zip(fields, col_widths):
+                value = row[field] if row[field] is not None else "—"
+                text = Paragraph(escape(str(value)), body_style)
+                cells.append(KeepInFrame(width - 12, 74, [text], mode="shrink"))
+            barcode = reference_barcode(row["reference"], width=266, height=66)
+            cells.append(barcode or Paragraph("Non encodable", body_style))
+            table_data.append(cells)
+        story.append(Table(
+            table_data, colWidths=col_widths, rowHeights=[24] + [80] * (len(table_data) - 1),
+            style=table_style,
+        ))
+    if not rows:
+        story.append(Paragraph("Aucune référence configurée.", title_style))
+    output = io.BytesIO()
+    SimpleDocTemplate(
+        output, pagesize=landscape(A4), title="Référentiel découpe",
+        leftMargin=20, rightMargin=20, topMargin=24, bottomMargin=24,
+    ).build(story)
+    output.seek(0)
+    return send_file(
+        output, mimetype="application/pdf", as_attachment=True,
+        download_name="referentiel-decoupe-codes-barres.pdf",
+    )
+
+
+@app.get("/api/admin/referentiel/export")
+@require_admin
+def export_referentiel(user):
+    rows = get_referentiel_rows()
 
     workbook = Workbook()
     sheet = workbook.active
@@ -3082,17 +3157,14 @@ def export_referentiel(user):
 @app.get("/api/admin/referentiel")
 @require_admin
 def list_referentiel(user):
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, projet, version, coiffe, reference, designation,
-                       conditionnement_std, seuil_critique, seuil_alerte
-                FROM articles_referentiel
-                ORDER BY projet, version, coiffe, reference
-                """
+    rows = get_referentiel_rows()
+    if request.args.get("codes_barres") == "1":
+        for row in rows:
+            barcode = reference_barcode(row["reference"], width=180, height=34)
+            row["code_barres_svg"] = (
+                b64encode(barcode.asString("svg").encode("utf-8")).decode("ascii") if barcode else None
             )
-            return jsonify(cur.fetchall())
+    return jsonify(rows)
 
 
 @app.put("/api/admin/referentiel/<int:article_id>")

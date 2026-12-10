@@ -2070,7 +2070,7 @@ document.querySelector("#printer-print-test").addEventListener("click", async ()
 
 async function loadReferentiel() {
   try {
-    const rows = await api("/api/admin/referentiel");
+    const rows = await api("/api/admin/referentiel?codes_barres=1");
     const search = document.querySelector("#referentiel-search");
     document.querySelector("#referentiel-select-all").checked = false;
     document.querySelector("#referentiel-delete-selected").disabled = true;
@@ -2082,7 +2082,13 @@ async function loadReferentiel() {
         <td><span class="project-badge">${escapeHtml(row.projet)}</span></td>
         <td>${escapeHtml(row.version)}</td>
         <td><strong>${escapeHtml(row.coiffe)}</strong></td>
-        <td><strong class="reference-code">${escapeHtml(row.reference)}</strong></td>
+        <td>
+          <strong class="reference-code">${escapeHtml(row.reference)}</strong>
+          ${row.code_barres_svg
+            ? `<img class="reference-barcode" src="data:image/svg+xml;base64,${escapeHtml(row.code_barres_svg)}"
+                    width="180" height="34" alt="" loading="lazy" decoding="async" />`
+            : '<small class="reference-barcode-status">Code-barres non disponible</small>'}
+        </td>
         <td>${escapeHtml(row.designation || "—")}</td>
         <td class="number-column"><span class="metric-badge">${row.conditionnement_std}</span></td>
         <td class="number-column"><span class="threshold-badge critical">${row.seuil_critique}</span></td>
@@ -2340,10 +2346,15 @@ document.querySelector("#import-form").addEventListener("submit", async (event) 
   }
 });
 
-document.querySelector("#export-referentiel").addEventListener("click", async (event) => {
+document.querySelectorAll("#export-referentiel, #export-referentiel-pdf").forEach((exportLink) => {
+  exportLink.addEventListener("click", downloadReferentiel);
+});
+
+async function downloadReferentiel(event) {
   event.preventDefault();
+  const exportLink = event.currentTarget;
   try {
-    const response = await fetch("/api/admin/referentiel/export", {
+    const response = await fetch(exportLink.href, {
       headers: { "Authorization": `Bearer ${token}` },
     });
     if (!response.ok) throw new Error("Export impossible");
@@ -2351,13 +2362,13 @@ document.querySelector("#export-referentiel").addEventListener("click", async (e
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "referentiel-decoupe.xlsx";
+    link.download = exportLink.download || "referentiel-decoupe.xlsx";
     link.click();
     URL.revokeObjectURL(url);
   } catch (error) {
     showToast(error.message);
   }
-});
+}
 
 document.querySelector("#adjustment-form").addEventListener("submit", async (event) => {
   event.preventDefault();

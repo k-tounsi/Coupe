@@ -14,7 +14,7 @@
     <link rel="icon" type="image/png" href="/sage-favicon.png" />
     <link rel="apple-touch-icon" href="/sage-favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=20261206two-printer-profiles" />
+    <link rel="stylesheet" href="/styles.css?v=referentiel-codes-barres" />
   </head>
   <body>
     <main id="login-screen" class="login-screen">
@@ -703,6 +703,8 @@
                     <input id="referentiel-search" type="search"
                            placeholder="Projet, version, coiffe, référence, désignation..." autocomplete="off" />
                   </label>
+                  <a class="button-link" id="export-referentiel-pdf" href="/api/admin/referentiel/export.pdf"
+                     download="referentiel-decoupe-codes-barres.pdf">Exporter la liste complète (PDF)</a>
                   <button id="referentiel-delete-selected" class="secondary danger" type="button" disabled>Supprimer la sélection</button>
                   <span id="referentiel-count" class="users-count">0 référence</span>
                 </div>
@@ -715,7 +717,7 @@
                       <th>Projet</th>
                       <th>Version</th>
                       <th>Coiffe</th>
-                      <th>Référence</th>
+                      <th>Référence et code-barres</th>
                       <th>Désignation</th>
                       <th class="number-column">Conditionnement std</th>
                       <th class="number-column">Seuil critique</th>
@@ -1030,6 +1032,6 @@
     </dialog>
 
     <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
-    <script src="/app.js?v=20261210scan-cart"></script>
+    <script src="/app.js?v=referentiel-codes-barres"></script>
   </body>
 </html>

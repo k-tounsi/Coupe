@@ -1,4 +1,4 @@
 services:
   api:
     environment:
-      DB_NAME: decoupe_import_20261210
+      DB_NAME: ${DECOUPE_DB_NAME:-nouvelle_application}
