@@ -1,0 +1,19 @@
+{
+  "name": "SAGE Gestion Étiquettes & Stock Découpe",
+  "short_name": "Stock Découpe",
+  "description": "Tableau de bord et traçabilité du stock de l'atelier découpe",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f5f7f9",
+  "theme_color": "#0d7b42",
+  "icons": [
+    {
+      "src": "/sage-favicon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

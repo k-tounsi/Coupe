@@ -1,0 +1,1027 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0d7b42" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Stock Découpe" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>Gestion Étiquettes & Stock Découpe</title>
+    <link rel="icon" type="image/png" href="/sage-favicon.png" />
+    <link rel="apple-touch-icon" href="/sage-favicon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/styles.css?v=20261206two-printer-profiles" />
+  </head>
+  <body>
+    <main id="login-screen" class="login-screen">
+      <section class="login-card">
+        <div class="login-brand">
+          <img class="login-logo" src="/sage-logo.png" alt="SAGE Automotive Interiors" />
+          <h1>Traçabilité<br /><span>découpe</span></h1>
+          <p>Gestion des étiquettes et du stock pour l'atelier découpe.</p>
+          <ul>
+            <li>Impression des étiquettes</li>
+            <li>Suivi du stock par douchette</li>
+            <li>Tableau de bord en temps réel</li>
+          </ul>
+        </div>
+        <div class="login-content">
+          <h2>Connexion</h2>
+          <p class="login-intro">Scannez votre code opérateur/magasinier ou utilisez les accès administrateur.</p>
+          <div class="login-mode-tabs" role="tablist" aria-label="Mode de connexion">
+            <button type="button" class="login-mode-button active" data-login-mode="barcode" role="tab" aria-selected="true">
+              <span aria-hidden="true">▮▯</span> Scanner
+            </button>
+            <button type="button" class="login-mode-button" data-login-mode="admin" role="tab" aria-selected="false">
+              Administrateur
+            </button>
+          </div>
+          <form id="barcode-login-form">
+            <label>
+              Code-barres
+              <input name="barcode" autocomplete="off" inputmode="none" required placeholder="Scannez le code-barres du matricule" />
+            </label>
+            <button type="submit">Se connecter au scanner</button>
+          </form>
+          <form id="login-form" hidden>
+            <label>
+              Matricule
+              <input name="matricule" autocomplete="username" required placeholder="Votre matricule" />
+            </label>
+            <label>
+              Mot de passe
+              <input name="password" type="password" autocomplete="current-password" required />
+            </label>
+            <button type="submit">Se connecter</button>
+          </form>
+          <a class="guide-link" href="/guides/guide-utilisateur.pdf" target="_blank" rel="noopener">
+            Télécharger le guide utilisateur détaillé (PDF)
+          </a>
+          <a class="guide-link apk-download-link" href="/apk/sage-stock-decoupe.apk" download>
+            Télécharger l’application Android Honeywell EDA51
+          </a>
+          <p class="demo-accounts">
+            Administrateur : identifiant et mot de passe<br />
+            Opérateur / magasinier : code-barres du matricule
+          </p>
+        </div>
+      </section>
+    </main>
+
+    <div id="app-shell" class="app-shell" hidden>
+      <aside class="sidebar">
+        <div class="sidebar-brand">
+          <img class="sidebar-logo" src="/sage-logo.png" alt="SAGE Automotive Interiors" />
+          <span>Traçabilité découpe</span>
+        </div>
+        <nav>
+          <button class="nav-button active" data-section="dashboard">Tableau de bord</button>
+          <button class="nav-button nav-subitem" data-section="detail">Détail</button>
+          <button class="nav-button" data-section="print">Impression</button>
+          <button class="nav-button" data-section="scan">Stock douchette</button>
+          <button class="nav-button admin-only" data-section="admin" hidden>Administration</button>
+          <button class="nav-button" data-section="ecopacks">Invenataire Coupe</button>
+        </nav>
+        <a class="sidebar-guide" href="/guides/guide-utilisateur.pdf" target="_blank" rel="noopener">
+          Guide PDF
+        </a>
+      </aside>
+
+      <main class="workspace">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">Atelier découpe</p>
+            <h1 id="page-title">Tableau de bord</h1>
+          </div>
+          <div class="user-box">
+            <div>
+              <strong id="user-name"></strong>
+              <span id="user-role"></span>
+            </div>
+            <button id="logout-button" class="secondary" type="button">Déconnexion</button>
+          </div>
+        </header>
+
+        <section id="dashboard-section" class="module-section stock-dashboard">
+          <header class="stock-dashboard-header">
+            <div class="stock-dashboard-title">
+              <span class="dashboard-app-icon" aria-hidden="true">▥</span>
+              <div>
+                <p class="eyebrow">Stock découpe · Pilotage atelier</p>
+                <h2 id="dashboard-project-title">Tous les projets</h2>
+                <span id="dashboard-updated">Chargement du stock…</span>
+              </div>
+            </div>
+            <div class="stock-dashboard-actions">
+              <button id="dashboard-menu-button" class="secondary menu-button" type="button" aria-pressed="false" aria-label="Afficher le menu">☰ Menu</button>
+              <button id="fullscreen-dashboard" class="secondary fullscreen-button" type="button" aria-pressed="false">⛶ Plein écran</button>
+              <button id="export-dashboard-ppt" class="secondary" type="button">Exporter le rapport PPT</button>
+            </div>
+          </header>
+          <div class="stock-project-picker">
+            <span class="eyebrow">Choisir un projet</span>
+            <div id="dashboard-project-buttons" class="stock-project-buttons" role="group" aria-label="Choisir un projet"></div>
+          </div>
+          <div id="dashboard-stock-summary" class="stock-dashboard-summary"></div>
+          <p id="dashboard-error" class="stock-dashboard-error" role="alert" hidden></p>
+          <div class="stock-board">
+            <div class="stock-board-heading">
+              <h3>Matrice stock : coiffe / version</h3>
+              <span id="dashboard-reference-count">—</span>
+            </div>
+            <div class="stock-board-table-wrap">
+              <table class="stock-board-table">
+                <caption class="stock-table-caption">Matrice des quantités en stock par coiffe verticale et version horizontale.</caption>
+                <thead><tr><th scope="col">Coiffe</th><th scope="col">Chargement…</th></tr></thead>
+                <tbody id="dashboard-stock-table"><tr><td colspan="2" class="empty-state">Chargement du stock…</td></tr></tbody>
+                <tfoot><tr><th scope="row">Total pièces en stock</th><td id="dashboard-stock-total" class="stock-quantity">—</td></tr></tfoot>
+              </table>
+            </div>
+            <p id="dashboard-reading-hint" class="stock-board-hint">Mode TV après 5 secondes sans interaction · Bougez la souris pour retrouver les commandes.</p>
+          </div>
+        </section>
+
+        <section id="detail-section" class="module-section" hidden>
+          <div class="detail-hero">
+            <div class="dashboard-hero-title">
+              <span class="dashboard-app-icon">▥</span>
+              <div>
+                <p class="eyebrow">Analyse détaillée</p>
+                <h2>Indicateurs et stock par référence</h2>
+              </div>
+            </div>
+            <button id="detail-back-dashboard" class="secondary" type="button">Retour au tableau de bord</button>
+          </div>
+          <div class="card dashboard-filters-card">
+            <div class="section-heading referentiel-toolbar">
+              <div>
+                <h2>Filtres du détail</h2>
+                <p class="section-description">Affinez le projet par version, coiffe et référence.</p>
+              </div>
+              <button id="reset-detail-filters" class="secondary" type="button">Réinitialiser</button>
+            </div>
+            <div class="dashboard-filters detail-filters">
+              <label>Projet<select id="detail-project"><option value="">Tous les projets</option></select></label>
+              <label>Version<select id="detail-version"><option value="">Toutes les versions</option></select></label>
+              <label>Coiffe<select id="detail-coiffe"><option value="">Toutes les coiffes</option></select></label>
+              <label>Référence<select id="detail-reference"><option value="">Toutes les références</option></select></label>
+            </div>
+          </div>
+          <div id="detail-kpis" class="kpis dashboard-kpis"></div>
+          <div class="detail-grid">
+            <div class="card detail-stock-card">
+              <div class="section-heading detail-table-heading">
+                <h2>Stock par référence</h2>
+                <div id="detail-line-tabs" class="tabs"></div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>État</th>
+                      <th>Ligne</th>
+                      <th>Projet</th>
+                      <th>Coiffe</th>
+                      <th>Référence</th>
+                      <th>Pièces</th>
+                      <th>Box</th>
+                    </tr>
+                  </thead>
+                  <tbody id="detail-stock-table"></tbody>
+                </table>
+              </div>
+              <div class="detail-pagination">
+                <span id="detail-page-summary"></span>
+                <div id="detail-page-controls"></div>
+              </div>
+            </div>
+            <aside class="detail-side">
+              <article class="card detail-chart-card">
+                <h2>Répartition du stock</h2>
+                <div class="detail-donut-layout">
+                  <div id="detail-status-donut" class="status-donut" role="img" aria-label="Répartition du stock"></div>
+                  <div id="detail-status-legend" class="project-legend"></div>
+                </div>
+              </article>
+              <article class="card detail-health-card">
+                <span class="health-icon">✓</span>
+                <div><strong>Stock global</strong><small id="detail-health-message">Situation sous contrôle</small></div>
+              </article>
+            </aside>
+          </div>
+        </section>
+
+        <section id="print-section" class="module-section" hidden>
+          <div class="print-page">
+            <div class="print-hero">
+              <div class="dashboard-hero-title">
+                <span class="dashboard-app-icon">▣</span>
+                <div>
+                  <p class="eyebrow">Atelier découpe</p>
+                  <h2>Impression d'étiquettes</h2>
+                  <span>Sélectionnez vos critères et lancez l'impression</span>
+                </div>
+              </div>
+            </div>
+            <div class="print-layout">
+            <article class="card print-choice-card">
+              <header class="step-heading"><span>1</span><h2>Choix des critères</h2></header>
+              <form id="print-form">
+                <div class="print-fields">
+                  <label><span>▦ Projet</span><select name="project" required></select></label>
+                  <label><span>◆ Version</span><select name="version" required></select></label>
+                  <label><span>⚙ Coiffe</span><select name="coiffe" required></select></label>
+                  <label><span>✓ Référence</span><select name="reference" required></select></label>
+                  <label><span># Quantité totale</span><input name="quantity" type="number" min="1" value="1" required /></label>
+                </div>
+                <div id="print-status" class="print-status ready">
+                  <span>✓</span>
+                  <div><strong>Prêt à imprimer</strong><small>Sélectionnez un article et une quantité.</small></div>
+                </div>
+                <div class="print-actions">
+                  <button type="button" class="secondary" id="print-reset">↻ Réinitialiser</button>
+                  <button type="submit">▣ Imprimer directement</button>
+                </div>
+                <p class="section-description">Imprimante A5 paysage (210 × 148 mm), taille réelle 100 %. Impression directe PCL 5/PJL sur le port 9100 ; PDF disponible si l'envoi direct échoue.</p>
+              </form>
+            </article>
+
+            </div>
+            <article class="card printed-labels-card">
+              <div class="section-heading">
+                <div>
+                  <h2>Historique des étiquettes</h2>
+                  <p class="section-description">Toutes les étiquettes avec leurs détails et leur identifiant unique.</p>
+                </div>
+                <button id="labels-history-refresh" class="secondary" type="button">Actualiser</button>
+              </div>
+              <div class="table-wrap">
+                <table class="printed-labels-table">
+                  <thead>
+                    <tr>
+                      <th>ID unique</th><th>Date / heure</th><th>Projet</th><th>Version</th>
+                      <th>Coiffe</th><th>Référence</th><th>Quantité</th><th>Format</th>
+                      <th>Opérateur</th><th>Statut</th><th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="printed-labels-list"></tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section id="scan-section" class="module-section" hidden>
+          <div class="scan-page">
+            <header class="scan-hero">
+              <div class="scan-hero-title"><span>▥</span><div><p class="eyebrow">Atelier découpe</p><h2>Stock par douchette</h2><small>Contrôlez le stock en scannant ou en saisissant un code-barres</small></div></div>
+            </header>
+            <div class="scan-layout">
+              <article class="card scanner-control-card">
+                <div class="scanner-control-heading">
+                  <span>⌕</span><div><h2>Contrôle par douchette</h2><p>Douchette USB, clavier ou caméra smartphone</p></div>
+                  <span id="scan-device-badge" class="users-count">DÉTECTION</span>
+                </div>
+                <form id="scan-form">
+                  <label>Code-barres ou QR Code
+                    <div class="scan-input-row">
+                      <input id="scan-input" class="invalid" name="code" autocomplete="off" spellcheck="false"
+                             placeholder="Scanner ou saisir le code..." aria-describedby="scan-feedback" autofocus />
+                      <button id="open-camera-scan" type="button" aria-label="Lire avec la caméra">▣</button>
+                    </div>
+                  </label>
+                  <div class="scan-mode-display">
+                    <span>Mode opérationnel</span>
+                    <strong id="scan-mode-label">Entrée magasin</strong>
+                  </div>
+                  <fieldset id="scan-entry-status" class="scan-entry-status">
+                    <legend>Statut de la prochaine entrée</legend>
+                    <div class="scan-entry-status-options">
+                      <label><input type="radio" name="scanEntryStatus" value="COMPLET" checked /><span>Complet</span></label>
+                      <label><input type="radio" name="scanEntryStatus" value="INCOMPLET" /><span>Incomplet</span></label>
+                      <label><input type="radio" name="scanEntryStatus" value="EN_COURS" /><span>En cours de traitement</span></label>
+                    </div>
+                    <small>Après une entrée réussie, le statut revient à Complet.</small>
+                  </fieldset>
+                  <div class="scan-or"><span>OU</span></div>
+                  <button id="manual-camera-button" class="camera-scan-button" type="button">
+                    <strong>Scanner avec la caméra</strong>
+                    <small>QR Code et code-barres sur Android / iOS</small>
+                  </button>
+                  <button type="submit" class="scan-submit error">Valider</button>
+                </form>
+                <div id="scan-feedback" class="scan-feedback neutral" role="status" aria-live="assertive">Prêt pour la lecture</div>
+              </article>
+
+              <article class="card scanner-visual-card">
+                <div class="scanner-status success">
+                  <span>✓</span><div><strong>Stock contrôlé</strong><small id="scanner-status-text">avec succès</small></div>
+                </div>
+                <div class="scanner-illustration">
+                  <div class="scanner-gun"><i></i><b></b></div>
+                  <div class="scanner-beam"></div>
+                  <div class="sample-label">
+                    <strong>SAGE</strong><span>Automotive Interiors</span>
+                    <div class="sample-code"></div><small>TC-SCAN-001</small>
+                  </div>
+                </div>
+                <div class="scanner-result-details" id="scanner-result-details">
+                  <table class="scanner-result-table">
+                    <tbody>
+                      <tr><th>Projet</th><td>—</td></tr>
+                      <tr><th>Référence</th><td>—</td></tr>
+                      <tr><th>Coiffe</th><td>—</td></tr>
+                      <tr><th>Quantité</th><td>—</td></tr>
+                      <tr><th>Statut</th><td><span class="processing-status-badge en-cours">En attente</span></td></tr>
+                      <tr class="scan-result-id"><th>ID unique</th><td>—</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </article>
+            </div>
+            <div class="scan-help">
+              <span>ⓘ</span> Douchette USB : validation automatique du code, sans clavier ni souris.
+              <a href="/guides/commandes-douchette.pdf" target="_blank" rel="noopener">Codes de commande à imprimer</a>
+              <div class="mode-switch">
+                <button id="mode-entree" class="mode-button active" type="button" data-mode="ENTREE" aria-pressed="true">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-5"/><path d="M3 12h12m-4-4 4 4-4 4"/></svg>
+                  Entrée magasin <span class="mode-selected" aria-hidden="true">✓</span>
+                </button>
+                <button id="mode-sortie" class="mode-button" type="button" data-mode="SORTIE" aria-pressed="false">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5"/><path d="M9 12h12m-4-4 4 4-4 4"/></svg>
+                  Sortie couture <span class="mode-selected" aria-hidden="true">✓</span>
+                </button>
+              </div>
+            </div>
+            <article id="bulk-status-import-card" class="card bulk-status-import-card" hidden>
+              <div class="section-heading">
+                <div>
+                  <h2>Import Excel des statuts</h2>
+                  <p class="section-description">Téléchargez le modèle, renseignez les statuts COMPLET / INCOMPLET / EN_COURS, puis importez-les en masse.</p>
+                </div>
+                <button id="download-status-template" type="button" class="secondary">Télécharger le modèle Excel</button>
+              </div>
+              <form id="status-import-form" class="bulk-status-import-form">
+                <label>
+                  Fichier Excel
+                  <input name="file" type="file" accept=".xlsx" required />
+                </label>
+                <button type="submit">Importer les statuts</button>
+              </form>
+            </article>
+            <article class="card scan-history-card">
+              <div class="section-heading scan-history-heading">
+                <div>
+                  <h2>Historique des transactions</h2>
+                  <p class="section-description">Dernières entrées, sorties et modifications de statut.</p>
+                </div>
+                <button id="scan-history-refresh" class="secondary transaction-icon-button" type="button">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5"/><path d="M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>
+                  <span>Actualiser</span>
+                </button>
+              </div>
+              <label class="scan-history-search" for="scan-history-search">
+                Rechercher un ID unique
+                <input id="scan-history-search" type="search" autocomplete="off" spellcheck="false"
+                       placeholder="Saisir ou scanner un ID, ex. TC-9288D1170815"
+                       aria-describedby="scan-history-search-help" />
+                <small id="scan-history-search-help">Scannez un ID complet pour modifier directement son statut. Recherche partielle possible ; les 100 dernières correspondances sont affichées.</small>
+              </label>
+              <div class="scan-history-toolbar" aria-label="Filtres de l'historique">
+                <div class="scan-history-action-filters">
+                  <button type="button" class="history-filter-button history-filter-all active" data-history-action="ALL">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h10M7 12h10M7 16h6"/></svg>
+                    <span>Toutes</span>
+                  </button>
+                  <button type="button" class="history-filter-button history-filter-entree" data-history-action="ENTREE">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+                    <span>Entrées</span>
+                  </button>
+                  <button type="button" class="history-filter-button history-filter-sortie" data-history-action="SORTIE">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21V9"/><path d="m7 14 5-5 5 5"/><path d="M5 3h14"/></svg>
+                    <span>Sorties</span>
+                  </button>
+                  <button type="button" class="history-filter-button history-filter-statut" data-history-action="CHANGEMENT_STATUT">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></svg>
+                    <span>Statuts</span>
+                  </button>
+                  <button type="button" class="history-filter-button history-filter-erreur" data-history-action="ERREUR_SCAN">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.6 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+                    <span>Erreurs</span>
+                  </button>
+                </div>
+                <span id="scan-history-count" class="scan-history-count">0 transaction</span>
+              </div>
+              <div class="table-wrap">
+                <table class="scan-history-table">
+                  <thead>
+                    <tr>
+                      <th>Date / heure</th>
+                      <th>Action</th>
+                      <th>ID unique</th>
+                      <th>Projet</th>
+                      <th>Référence</th>
+                      <th>Coiffe</th>
+                      <th>Quantité</th>
+                      <th>Statut</th>
+                      <th>Description</th>
+                      <th>Opérateur</th>
+                    </tr>
+                  </thead>
+                  <tbody id="scan-history-list">
+                    <tr><td colspan="10" class="scan-history-empty">Chargement de l'historique…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section id="ecopacks-section" class="module-section" hidden>
+          <div class="ecopacks-page">
+            <header class="ecopacks-hero">
+              <div class="ecopacks-hero-title">
+                <span>▦</span>
+                <div>
+                  <p class="eyebrow">Contrôle sous douchette</p>
+                  <h2>Invenataire Coupe</h2>
+                  <small>Scannez les codes-barres des articles contenus dans les écopacks sans étiquette</small>
+                </div>
+              </div>
+            </header>
+
+            <div class="ecopacks-layout">
+              <article class="card ecopack-control-card">
+                <div class="section-heading">
+                  <div>
+                    <h2>Lot en cours</h2>
+                    <p class="section-description">Créez un lot, puis scannez chaque article contenu.</p>
+                  </div>
+                  <span id="ecopack-session-status" class="users-count">AUCUN LOT</span>
+                </div>
+
+                <form id="ecopack-create-form" class="ecopack-create-form">
+                  <label>Référence du lot
+                    <input name="reference" autocomplete="off" placeholder="Ex. ECO-LOT-001" />
+                  </label>
+                  <label>Destination du tri
+                    <select name="destination">
+                      <option value="A_TRIER">À trier</option>
+                      <option value="MAGASIN">Magasin</option>
+                      <option value="COUTURE">Couture</option>
+                      <option value="REPRISE">Reprise</option>
+                      <option value="QUARANTAINE">Quarantaine</option>
+                      <option value="REBUT">Rebut</option>
+                    </select>
+                  </label>
+                  <button type="submit">Créer le lot</button>
+                </form>
+
+                <form id="ecopack-scan-form" class="ecopack-scan-form" hidden>
+                  <label>Code-barres de l'article
+                    <div class="ecopack-input-row">
+                      <input id="ecopack-scan-input" name="code" autocomplete="off" spellcheck="false"
+                             placeholder="Scanner ou saisir le code..." />
+                      <button type="submit" aria-label="Ajouter le code">Ajouter</button>
+                    </div>
+                  </label>
+                  <small>Douchette USB : les codes sont envoyés automatiquement après 300 ms.</small>
+                </form>
+
+                <div id="ecopack-scan-feedback" class="ecopack-feedback neutral" role="status" aria-live="assertive">
+                  Créez un lot avant de commencer le tri.
+                </div>
+              </article>
+
+              <article class="card ecopack-summary-card">
+                <div class="section-heading">
+                  <div>
+                    <h2>Résumé du lot</h2>
+                    <p id="ecopack-session-reference" class="section-description">Aucun lot actif</p>
+                  </div>
+                </div>
+                <div class="ecopack-kpis">
+                  <div><span>Articles scannés</span><strong id="ecopack-count-articles">0</strong></div>
+                  <div><span>Articles connus</span><strong id="ecopack-count-known">0</strong></div>
+                  <div><span>Anomalies</span><strong id="ecopack-count-anomalies">0</strong></div>
+                  <div><span>Triés</span><strong id="ecopack-count-tried">0</strong></div>
+                </div>
+                <button id="ecopack-close-session" class="secondary" type="button" hidden>Clôturer le lot</button>
+              </article>
+            </div>
+
+            <article class="card ecopack-items-card">
+              <div class="section-heading">
+                <div>
+                  <h2>Articles scannés</h2>
+                  <p class="section-description">Modifiez la destination ou le statut de chaque article si nécessaire.</p>
+                </div>
+                <button id="ecopack-items-refresh" class="secondary" type="button">Actualiser</button>
+              </div>
+              <div class="table-wrap">
+                <table class="ecopack-items-table">
+                  <thead>
+                    <tr>
+                      <th>Date / heure</th>
+                      <th>Code-barres</th>
+                      <th>Projet</th>
+                      <th>Référence</th>
+                      <th>Coiffe</th>
+                      <th>Quantité</th>
+                      <th>Résultat</th>
+                      <th>Destination</th>
+                      <th>Statut</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ecopack-items-list">
+                    <tr><td colspan="10" class="ecopack-empty">Aucun article scanné.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+
+            <article class="card ecopack-history-card">
+              <div class="section-heading">
+                <div>
+                  <h2>Historique des lots</h2>
+                  <p class="section-description">Lots écopacks créés et clôturés.</p>
+                </div>
+                <button id="ecopack-history-refresh" class="secondary" type="button">Actualiser</button>
+              </div>
+              <div class="table-wrap">
+                <table class="ecopack-history-table">
+                  <thead>
+                    <tr>
+                      <th>Référence</th>
+                      <th>Destination</th>
+                      <th>Statut</th>
+                      <th>Articles</th>
+                      <th>Anomalies</th>
+                      <th>Création</th>
+                      <th>Opérateur</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ecopack-history-list">
+                    <tr><td colspan="8" class="ecopack-empty">Chargement…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section id="admin-section" class="module-section" hidden>
+          <div class="admin-tabs" role="tablist" aria-label="Sections d'administration">
+            <button class="admin-tab active" type="button" role="tab" aria-selected="true" aria-controls="admin-users-panel" data-admin-tab="users">
+              1. Gestion utilisateurs
+            </button>
+            <button class="admin-tab" type="button" role="tab" aria-selected="false" aria-controls="admin-settings-panel" data-admin-tab="settings">
+              2. Paramétrage
+            </button>
+            <button class="admin-tab" type="button" role="tab" aria-selected="false" aria-controls="admin-history-panel" data-admin-tab="history">
+              3. Historique
+            </button>
+            <button class="admin-tab" type="button" role="tab" aria-selected="false" aria-controls="admin-printer-panel" data-admin-tab="printer">
+              4. Configuration imprimante
+            </button>
+          </div>
+
+          <article id="admin-users-panel" class="card admin-panel" role="tabpanel">
+            <div class="section-heading">
+              <h2>Gestion utilisateurs</h2>
+              <p>Créer les comptes et gérer les droits d'accès.</p>
+            </div>
+            <div class="admin-users-layout">
+              <section class="admin-users-create" aria-labelledby="users-create-title">
+                <h3 id="users-create-title">Créer un utilisateur</h3>
+                <p class="section-description">Ajouter un nouveau compte et définir son accès.</p>
+                <form id="user-form">
+                  <label>Nom complet<input name="nom" required /></label>
+                  <label>Matricule<input name="matricule" required /></label>
+                  <label>
+                    Rôle
+                    <select name="role">
+                      <option value="Operateur_Coupe">Opérateur Coupe</option>
+                      <option value="Magasinier">Magasinier</option>
+                      <option value="Administrateur">Administrateur</option>
+                    </select>
+                  </label>
+                  <label id="admin-user-password-field" hidden>
+                    Mot de passe initial
+                    <input name="password" type="password" minlength="6" />
+                  </label>
+                  <button type="submit">Créer l'utilisateur</button>
+                </form>
+              </section>
+              <section class="admin-users-existing" aria-labelledby="users-list-title">
+                <div class="users-list-heading">
+                  <div>
+                    <h3 id="users-list-title">Comptes existants</h3>
+                    <p class="section-description">Identifiants de connexion et droits de chaque compte.</p>
+                  </div>
+                  <span id="users-count" class="users-count">0 compte</span>
+                </div>
+                <div class="table-wrap users-table-wrap">
+                  <table class="users-table">
+                    <thead>
+                      <tr>
+                        <th>Nom</th>
+                        <th>Identifiant</th>
+                        <th>Rôle</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="users-list"></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          </article>
+
+          <div id="admin-settings-panel" class="admin-panel" role="tabpanel" hidden>
+            <article class="card admin-screen-card">
+              <div>
+                <h2>Mode TV automatique</h2>
+                <p class="section-description">Activé par défaut sur le tableau de bord après 5 secondes d'inactivité. Un mouvement ou un clic réaffiche les commandes, sans interrompre les autres écrans.</p>
+              </div>
+              <span id="admin-fullscreen-state" class="printer-state">Activé</span>
+              <button id="admin-fullscreen-toggle" type="button">Désactiver le mode TV</button>
+            </article>
+            <div class="grid-two">
+              <article class="card">
+                <h2>Import / génération Excel</h2>
+                <p class="section-description">Téléchargez le modèle, ajoutez les quantités à générer, puis importez le fichier pour créer automatiquement les références et les étiquettes uniques.</p>
+                <a class="button-link" href="/api/admin/referentiel/export" id="export-referentiel">Télécharger le modèle Excel</a>
+                <form id="import-form">
+                  <label>
+                    Fichier .xlsx
+                    <input name="file" type="file" accept=".xlsx" required />
+                  </label>
+                  <small class="section-description">Colonnes : projet, version, coiffe, reference, designation, conditionnement_std, seuil_critique, seuil_alerte, quantite_a_generer, format_impression, etat_traitement, description_statut.</small>
+                  <button type="submit">Importer / mettre à jour</button>
+                </form>
+              </article>
+
+              <article class="card">
+                <h2>Ajustement manuel de stock</h2>
+                <p class="section-description">Corriger exceptionnellement le statut d'une étiquette avec justification.</p>
+                <form id="adjustment-form">
+                  <label>Code-étiquette<input name="code" required /></label>
+                  <label>
+                    Statut
+                    <select name="status">
+                      <option value="IMPRIMEE">IMPRIMEE</option>
+                      <option value="EN_STOCK">EN_STOCK</option>
+                      <option value="SORTIE">SORTIE</option>
+                    </select>
+                  </label>
+                  <label>Motif obligatoire<textarea name="reason" required></textarea></label>
+                  <button type="submit">Appliquer l'ajustement</button>
+                </form>
+              </article>
+            </div>
+
+            <article class="card referentiel-card">
+              <div class="section-heading">
+                <div>
+                  <h2>Référentiel actuel</h2>
+                  <p class="section-description">Liste complète des articles configurés dans l'application.</p>
+                </div>
+                <div class="referentiel-toolbar-actions">
+                  <label class="referentiel-search">
+                    <span>Rechercher</span>
+                    <input id="referentiel-search" type="search"
+                           placeholder="Projet, version, coiffe, référence, désignation..." autocomplete="off" />
+                  </label>
+                  <button id="referentiel-delete-selected" class="secondary danger" type="button" disabled>Supprimer la sélection</button>
+                  <span id="referentiel-count" class="users-count">0 référence</span>
+                </div>
+              </div>
+              <div class="table-wrap referentiel-table-wrap">
+                <table class="referentiel-table">
+                  <thead>
+                    <tr>
+                      <th class="selection-column"><input id="referentiel-select-all" type="checkbox" aria-label="Tout sélectionner" /></th>
+                      <th>Projet</th>
+                      <th>Version</th>
+                      <th>Coiffe</th>
+                      <th>Référence</th>
+                      <th>Désignation</th>
+                      <th class="number-column">Conditionnement std</th>
+                      <th class="number-column">Seuil critique</th>
+                      <th class="number-column">Seuil alerte</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="referentiel-list"></tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+
+          <article id="admin-printer-panel" class="card admin-panel printer-config-panel" role="tabpanel" hidden>
+            <div class="section-heading">
+              <div>
+                <h2>Configuration imprimante</h2>
+                <p>Documents A5 paysage. Impression directe PCL 5/PJL sans téléchargement PDF.</p>
+              </div>
+              <span id="printer-config-state-top" class="printer-state">Non configurée</span>
+            </div>
+            <div class="printer-window-grid">
+              <section class="printer-connection-card">
+                <div class="printer-config-heading">
+                  <div class="printer-config-icon">▣</div>
+                  <div><h3>Format A5 et adresse réseau</h3><p class="section-description">Sélectionnez la Kyocera ou la HP, puis renseignez son adresse réseau.</p></div>
+                </div>
+                <form id="printer-config-form">
+                  <fieldset class="printer-choice-group">
+                    <legend>Modèle d'imprimante</legend>
+                    <div class="printer-choice-grid printer-model-choices">
+                      <label class="printer-choice-card">
+                        <input type="radio" name="model" value="Kyocera 1060" required />
+                        <span class="printer-choice-check" aria-hidden="true">✓</span>
+                        <span class="printer-choice-icon" aria-hidden="true">KY</span>
+                        <span class="printer-choice-text">
+                          <strong>Kyocera 1060</strong>
+                          <small>JetDirect PCL / PJL</small>
+                        </span>
+                      </label>
+                      <label class="printer-choice-card">
+                        <input type="radio" name="model" value="HP Color LaserJet Pro MFP 3303" />
+                        <span class="printer-choice-check" aria-hidden="true">✓</span>
+                        <span class="printer-choice-icon hp" aria-hidden="true">HP</span>
+                        <span class="printer-choice-text">
+                          <strong>HP LaserJet 3303</strong>
+                          <small>JetDirect PCL / PJL</small>
+                        </span>
+                      </label>
+                      <label class="printer-choice-card">
+                        <input type="radio" name="model" value="HP LaserJet Pro M404dn" />
+                        <span class="printer-choice-check" aria-hidden="true">✓</span>
+                        <span class="printer-choice-icon hp" aria-hidden="true">HP</span>
+                        <span class="printer-choice-text">
+                          <strong>HP LaserJet Pro M404dn</strong>
+                          <small>JetDirect PCL / PJL</small>
+                        </span>
+                      </label>
+                    </div>
+                  </fieldset>
+                  <fieldset class="printer-choice-group printer-role-config">
+                    <legend>Imprimante par profil utilisateur</legend>
+                    <div class="printer-role-grid">
+                      <label>Magasinier — modèle
+                        <select name="magasinierModel">
+                          <option value="Kyocera 1060">Kyocera 1060</option>
+                          <option value="HP Color LaserJet Pro MFP 3303">HP LaserJet 3303</option>
+                          <option value="HP LaserJet Pro M404dn">HP LaserJet Pro M404dn</option>
+                        </select>
+                      </label>
+                      <label>Magasinier — adresse IP
+                        <input name="magasinierIpAddress" inputmode="decimal" autocomplete="off" />
+                      </label>
+                      <label>Magasinier — port
+                        <input name="magasinierPort" type="number" min="1" max="65535" value="9100" />
+                      </label>
+                      <label>Opérateur Coupe — modèle
+                        <select name="operateurModel">
+                          <option value="Kyocera 1060">Kyocera 1060</option>
+                          <option value="HP Color LaserJet Pro MFP 3303">HP LaserJet 3303</option>
+                          <option value="HP LaserJet Pro M404dn" selected>HP LaserJet Pro M404dn</option>
+                        </select>
+                      </label>
+                      <label>Opérateur Coupe — adresse IP
+                        <input name="operateurIpAddress" inputmode="decimal" autocomplete="off" />
+                      </label>
+                      <label>Opérateur Coupe — port
+                        <input name="operateurPort" type="number" min="1" max="65535" value="9100" />
+                      </label>
+                    </div>
+                  </fieldset>
+                  <fieldset class="printer-choice-group">
+                    <legend>Format</legend>
+                    <div class="printer-choice-grid printer-format-choices">
+                      <label class="printer-choice-card">
+                        <input type="radio" name="format" value="A4" required />
+                        <span class="printer-choice-check" aria-hidden="true">✓</span>
+                        <span class="printer-choice-icon format" aria-hidden="true">A4</span>
+                        <span class="printer-choice-text">
+                          <strong>A4 portrait</strong>
+                          <small>210 × 297 mm</small>
+                        </span>
+                      </label>
+                      <label class="printer-choice-card">
+                        <input type="radio" name="format" value="A5_PORTRAIT" />
+                        <span class="printer-choice-check" aria-hidden="true">✓</span>
+                        <span class="printer-choice-icon format" aria-hidden="true">A5</span>
+                        <span class="printer-choice-text">
+                          <strong>A5 portrait</strong>
+                          <small>148 × 210 mm</small>
+                        </span>
+                      </label>
+                      <label class="printer-choice-card">
+                        <input type="radio" name="format" value="A5_PAYSAGE" />
+                        <span class="printer-choice-check" aria-hidden="true">✓</span>
+                        <span class="printer-choice-icon format landscape" aria-hidden="true">A5</span>
+                        <span class="printer-choice-text">
+                          <strong>A5 paysage</strong>
+                          <small>210 × 148 mm</small>
+                        </span>
+                      </label>
+                    </div>
+                  </fieldset>
+                  <label>Adresse IP de l'imprimante<input name="ipAddress" inputmode="decimal" autocomplete="off" value="192.168.9.12" required /></label>
+                  <label>Port réseau<input name="port" type="number" min="1" max="65535" value="9100" required /></label>
+                  <label>Largeur étiquette (mm)
+                    <input name="labelWidthMm" type="number" value="210" readonly required />
+                  </label>
+                  <label>Hauteur étiquette (mm)
+                    <input name="labelHeightMm" type="number" value="148" readonly required />
+                  </label>
+                  <button class="printer-save-button" type="submit">Sauvegarder la configuration</button>
+                  <div class="printer-auto-default">Impression directe PCL 5/PJL activée après sauvegarde.</div>
+                  <div class="printer-role-test-grid">
+                    <button id="printer-test-open" type="button" class="printer-test-popup-button">
+                      Tester une imprimante
+                    </button>
+                    <div class="printer-test-results">
+                      <span>Magasinier : <strong id="printer-test-magasinier-status" class="printer-test-status">Non testé</strong></span>
+                      <span>Opérateur Coupe : <strong id="printer-test-operateur-status" class="printer-test-status">Non testé</strong></span>
+                    </div>
+                  </div>
+                  <dialog id="printer-test-role-dialog" class="printer-test-role-dialog">
+                    <div class="printer-test-role-dialog-heading">
+                      <h3>Choisir l’imprimante à tester</h3>
+                      <button id="printer-test-role-close" type="button" class="secondary" aria-label="Fermer">×</button>
+                    </div>
+                    <div class="printer-test-role-options">
+                      <button id="printer-test-magasinier" type="button" class="printer-test-role-option">
+                        <strong>Imprimante Magasinier</strong>
+                        <span>Kyocera 1060 — 192.168.10.183</span>
+                      </button>
+                      <button id="printer-test-operateur" type="button" class="printer-test-role-option">
+                        <strong>Imprimante Opérateur Coupe</strong>
+                        <span>HP M404dn — 192.168.10.182</span>
+                      </button>
+                    </div>
+                  </dialog>
+                  <div class="printer-config-actions">
+                    <button id="printer-print-test" type="button" class="secondary">Imprimer une page test</button>
+                  </div>
+                </form>
+              </section>
+              <section class="printer-requirements-card">
+                <h3>État requis</h3>
+                <ul>
+                  <li>Modèle et adresse réseau vérifiés</li>
+                  <li>Pilote installable sur la machine d'impression</li>
+                  <li>Papier A5 : 210 × 148 mm</li>
+                  <li>Orientation paysage, taille réelle 100 %</li>
+                  <li>Une page par feuille, recto uniquement</li>
+                </ul>
+                <p class="printer-help">L'API convertit l'étiquette A5 en PCL 5/PJL puis l'envoie directement sur le port 9100. Aucun téléchargement PDF n'est utilisé en mode direct.</p>
+              </section>
+            </div>
+          </article>
+
+          <article id="admin-history-panel" class="card admin-panel" role="tabpanel" hidden>
+            <div class="section-heading">
+                <h2>Historique</h2>
+                <div class="mode-switch">
+                  <button id="logs-tab-connexions" class="mode-button logs-tab active" type="button" data-log="connexions">Historique des connexions</button>
+                  <button id="logs-tab-activite" class="mode-button logs-tab" type="button" data-log="activite">Historique des transactions</button>
+                  <button id="logs-refresh" class="mode-button" type="button">Actualiser</button>
+                </div>
+            </div>
+            <p class="section-description">Historique complet réservé aux administrateurs : accès utilisateurs et mouvements stock.</p>
+            <label class="logs-search" for="logs-search">
+              Rechercher
+              <input id="logs-search" type="search" placeholder="Utilisateur, matricule, ID, projet, référence ou coiffe" autocomplete="off" />
+            </label>
+            <span id="logs-count" class="users-count">0 élément</span>
+            <div class="table-wrap">
+                <table>
+                  <thead id="logs-head"></thead>
+                  <tbody id="logs-table"></tbody>
+                </table>
+            </div>
+          </article>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="print-confirm-dialog" class="print-confirm-dialog">
+      <form method="dialog">
+        <div class="print-confirm-heading">
+          <span>▣</span>
+          <div><h2 id="print-confirm-title">Confirmer le PDF A5</h2><p id="print-confirm-subtitle">210 × 148 mm, paysage. Aucun envoi réseau automatique.</p></div>
+        </div>
+        <div id="print-confirm-details" class="print-confirm-details"></div>
+        <div class="print-confirm-actions">
+          <button value="cancel" class="secondary">Annuler</button>
+          <button id="print-confirm-submit" value="confirm">Télécharger le PDF A5</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="entry-status-dialog" class="entry-status-dialog">
+      <form id="entry-status-form">
+        <div class="entry-status-heading">
+          <span class="entry-status-icon">✓</span>
+          <div>
+            <p class="eyebrow">Statut du chariot</p>
+            <h2>Modifier le statut</h2>
+            <p>Sélectionnez le nouveau statut et ajoutez une description si nécessaire.</p>
+          </div>
+        </div>
+        <div class="entry-status-code">
+          <span>Code étiquette</span>
+          <strong id="entry-status-code">—</strong>
+        </div>
+        <div class="entry-status-options" role="radiogroup" aria-label="Statut de traitement">
+          <label class="entry-status-option status-complet">
+            <input type="radio" name="processingStatus" value="COMPLET" />
+            <span class="entry-status-option-icon">✓</span>
+            <span>
+              <strong>Complet</strong>
+              <small>Toute la quantité est disponible et prête.</small>
+            </span>
+          </label>
+          <label class="entry-status-option status-incomplet">
+            <input type="radio" name="processingStatus" value="INCOMPLET" />
+            <span class="entry-status-option-icon">!</span>
+            <span>
+              <strong>Incomplet</strong>
+              <small>Il manque des éléments ou une vérification.</small>
+            </span>
+          </label>
+          <label class="entry-status-option status-en-cours">
+            <input type="radio" name="processingStatus" value="EN_COURS" checked />
+            <span class="entry-status-option-icon">◷</span>
+            <span>
+              <strong>En cours de traitement</strong>
+              <small>La vérification ou le rangement est en cours.</small>
+            </span>
+          </label>
+        </div>
+        <label class="entry-status-description">
+          <span>Description <small>(facultative)</small></span>
+          <textarea name="statusDescription" rows="3" maxlength="300"
+                    placeholder="Ajoutez une précision sur le statut..."></textarea>
+        </label>
+        <label class="entry-status-description" for="status-command-input">
+          Commande douchette
+          <input id="status-command-input" autocomplete="off" spellcheck="false"
+                 placeholder="Scanner COMPLET, INCOMPLET, EN COURS ou ANNULER" />
+        </label>
+        <p id="entry-status-feedback" role="status" aria-live="polite"></p>
+        <div class="entry-status-actions">
+          <button id="entry-status-cancel" type="button" class="secondary">Annuler</button>
+          <button type="submit">Enregistrer le statut</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="referentiel-edit-dialog" class="referentiel-edit-dialog">
+      <form id="referentiel-edit-form">
+        <div class="section-heading">
+          <h2>Modifier la référence</h2>
+          <button type="button" class="secondary" id="referentiel-edit-close">Fermer</button>
+        </div>
+        <input name="id" type="hidden" />
+        <div class="referentiel-edit-grid">
+          <label>Projet<input name="projet" required /></label>
+          <label>Version<input name="version" required /></label>
+          <label>Coiffe<input name="coiffe" required /></label>
+          <label>Référence<input name="reference" required /></label>
+          <label>Désignation<input name="designation" placeholder="Libellé de la pièce" /></label>
+          <label>Conditionnement standard<input name="conditionnement_std" type="number" min="1" required /></label>
+          <label>Seuil critique<input name="seuil_critique" type="number" min="0" required /></label>
+          <label>Seuil alerte<input name="seuil_alerte" type="number" min="0" required /></label>
+        </div>
+        <button type="submit">Enregistrer les modifications</button>
+      </form>
+    </dialog>
+
+    <div id="toast" role="status" aria-live="polite"></div>
+    <dialog id="camera-dialog" class="camera-dialog">
+      <div class="camera-dialog-header">
+        <div><h2>Scanner avec la caméra</h2><p>Cadrez le QR Code ou le code-barres dans la zone.</p></div>
+        <button id="camera-close" class="secondary" type="button">Fermer</button>
+      </div>
+      <div class="camera-view">
+        <video id="camera-video" autoplay playsinline muted></video>
+        <div class="camera-target"></div>
+      </div>
+      <p id="camera-message" role="status">Initialisation de la caméra…</p>
+    </dialog>
+
+    <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+    <script src="/app.js?v=20261206two-printer-profiles"></script>
+  </body>
+</html>

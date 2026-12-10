@@ -1,0 +1,2589 @@
+const loginScreen = document.querySelector("#login-screen");
+const appShell = document.querySelector("#app-shell");
+const loginForm = document.querySelector("#login-form");
+const barcodeLoginForm = document.querySelector("#barcode-login-form");
+const toast = document.querySelector("#toast");
+let token = localStorage.getItem("tc_token");
+let currentUser = null;
+let kyoceraPrinterEnabled = false;
+let printerModelName = "Kyocera 1060";
+let printerFormatName = "A5_PAYSAGE";
+let scanMode = "ENTREE";
+let selectedDashboardLine = "";
+let dashboardTimer = null;
+let dashboardSource = null;
+let dashboardRequestId = 0;
+let idleTimer = null;
+let pendingDashboardFilters = null;
+let dashboardFilters = { project: "", version: "", coiffe: "", reference: "" };
+let detailPage = 1;
+const DETAIL_PAGE_SIZE = 8;
+const IDLE_DELAY = 5000;
+const IDLE_FILTER_EVENTS = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
+
+async function api(path, options = {}) {
+  const headers = { ...options.headers };
+  if (!(options.body instanceof FormData)) headers["Content-Type"] = "application/json";
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  const response = await fetch(path, { ...options, headers });
+  const contentType = response.headers.get("content-type") || "";
+  const body = contentType.includes("application/json")
+    ? await response.json().catch(() => ({}))
+    : null;
+
+  if (!response.ok) {
+    throw new Error(body?.error || body?.message || `Erreur HTTP ${response.status}`);
+  }
+  return body;
+}
+
+function showToast(message) {
+  toast.textContent = message;
+  toast.classList.add("show");
+  window.setTimeout(() => toast.classList.remove("show"), 2600);
+}
+
+function escapeHtml(value) {
+  const node = document.createElement("div");
+  node.textContent = value == null ? "" : String(value);
+  return node.innerHTML;
+}
+
+function setSection(section) {
+  if (currentUser?.role === "Magasinier") {
+    section = "print";
+  } else if (currentUser?.role === "Operateur_Coupe") {
+    if (!["print", "scan"].includes(section)) section = "scan";
+  }
+  stopIdleTimer();
+  document.body.classList.remove("dashboard-idle");
+  document.body.classList.remove("dashboard-menu-open");
+  const routes = {
+    dashboard: "/",
+    detail: "/detail",
+    print: "/impression",
+    scan: "/stock-douchette",
+    ecopacks: "/inventaire-ecopacks",
+    admin: "/administration",
+  };
+  if (routes[section] && window.location.pathname !== routes[section]) {
+    window.history.pushState({ section }, "", routes[section]);
+  }
+  document.body.classList.toggle("dashboard-immersive", section === "dashboard");
+  document.body.classList.toggle("dashboard-fullscreen", section === "dashboard" && Boolean(document.fullscreenElement));
+  document.querySelectorAll(".module-section").forEach((element) => {
+    element.hidden = element.id !== `${section}-section`;
+  });
+  document.querySelectorAll(".nav-button").forEach((button) => {
+    button.classList.toggle("active", button.dataset.section === section);
+  });
+  const titles = {
+    dashboard: "Tableau de bord",
+    detail: "Détail",
+    print: "Impression d'étiquettes",
+    scan: "Stock par douchette",
+    ecopacks: "Invenataire Coupe",
+    admin: "Administration",
+  };
+  document.querySelector("#page-title").textContent = titles[section];
+  if (section === "dashboard") {
+    selectedDashboardLine = "";
+    dashboardFilters.version = "";
+    dashboardFilters.coiffe = "";
+    dashboardFilters.reference = "";
+    loadDashboard();
+    startDashboardRefresh();
+    startIdleTimer();
+  } else {
+    stopDashboardRefresh();
+  }
+  if (section === "detail") loadDashboard(selectedDashboardLine);
+  if (section === "print") loadPrintCascade();
+  if (section === "admin") loadAdmin();
+  if (section === "scan") {
+    document.querySelector("#scan-input").focus();
+    loadScanHistory();
+  }
+  if (section === "ecopacks") {
+    loadEcopackHistory();
+    if (ecopackActiveSession) {
+      loadEcopackSession(ecopackActiveSession.id);
+    }
+  }
+}
+
+function completeLogin(result) {
+  token = result.token;
+  currentUser = result.user;
+  localStorage.setItem("tc_token", token);
+  loginScreen.hidden = true;
+  appShell.hidden = false;
+  loginForm.reset();
+  barcodeLoginForm.reset();
+  initializeApp();
+}
+
+loginForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(loginForm);
+  try {
+    const result = await api("/api/login", {
+      method: "POST",
+      body: JSON.stringify({
+        matricule: formData.get("matricule"),
+        password: formData.get("password"),
+      }),
+    });
+    completeLogin(result);
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+barcodeLoginForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(barcodeLoginForm);
+  try {
+    const result = await api("/api/login-barcode", {
+      method: "POST",
+      body: JSON.stringify({ barcode: formData.get("barcode") }),
+    });
+    completeLogin(result);
+  } catch (error) {
+    barcodeLoginForm.elements.barcode.select();
+    showToast(error.message);
+  }
+});
+
+document.querySelectorAll(".login-mode-button").forEach((button) => {
+  button.addEventListener("click", () => {
+    const mode = button.dataset.loginMode;
+    document.querySelectorAll(".login-mode-button").forEach((item) => {
+      const active = item === button;
+      item.classList.toggle("active", active);
+      item.setAttribute("aria-selected", String(active));
+    });
+    barcodeLoginForm.hidden = mode !== "barcode";
+    loginForm.hidden = mode !== "admin";
+    if (mode === "barcode") {
+      barcodeLoginForm.elements.barcode.focus();
+    } else {
+      loginForm.elements.matricule.focus();
+    }
+  });
+});
+
+async function initializeApp() {
+  try {
+    currentUser = await api("/api/me");
+  } catch (error) {
+    logout();
+    showToast(error.message);
+    return;
+  }
+
+  document.querySelector("#user-name").textContent = currentUser.nom;
+  document.querySelector("#user-role").textContent = currentUser.role;
+  const adminButton = document.querySelector(".admin-only");
+  if (currentUser.role === "Administrateur") {
+    adminButton.hidden = false;
+  } else {
+    adminButton.hidden = true;
+  }
+  const staffRole = ["Operateur_Coupe", "Magasinier"].includes(currentUser.role);
+  document.body.classList.toggle("staff-mobile-menu", staffRole);
+  document.body.classList.toggle("magasinier-mobile-menu", currentUser.role === "Magasinier");
+  document.querySelectorAll(".nav-button").forEach((button) => {
+    let allowed = false;
+    if (currentUser.role === "Magasinier") {
+      allowed = button.dataset.section === "print";
+    } else if (currentUser.role === "Operateur_Coupe") {
+      allowed = button.dataset.section === "print" || button.dataset.section === "scan";
+    } else {
+      allowed = true;
+    }
+    button.hidden = !allowed;
+  });
+  if (staffRole) {
+    document.querySelector(".sidebar-guide")?.setAttribute("hidden", "");
+  } else {
+    document.querySelector(".sidebar-guide")?.removeAttribute("hidden");
+  }
+  const bulkStatusCard = document.querySelector("#bulk-status-import-card");
+  if (bulkStatusCard) bulkStatusCard.hidden = currentUser.role !== "Administrateur";
+  pendingDashboardFilters = readSavedDashboardFilters();
+  applySavedDashboardFilters();
+  stopIdleTimer();
+  const initialSection = window.location.pathname === "/inventaire-ecopacks"
+    ? "ecopacks"
+    : window.location.pathname === "/stock-douchette"
+      ? "scan"
+      : window.location.pathname === "/impression"
+        ? "print"
+        : window.location.pathname === "/detail"
+          ? "detail"
+          : window.location.pathname === "/administration"
+            ? "admin"
+            : "dashboard";
+  setSection(initialSection);
+}
+
+function logout() {
+  stopIdleTimer();
+  document.body.classList.remove("dashboard-idle", "dashboard-immersive", "dashboard-menu-open");
+  token = null;
+  currentUser = null;
+  localStorage.removeItem("tc_token");
+  appShell.hidden = true;
+  loginScreen.hidden = false;
+  barcodeLoginForm.hidden = false;
+  loginForm.hidden = true;
+  document.querySelectorAll(".login-mode-button").forEach((item) => {
+    const active = item.dataset.loginMode === "barcode";
+    item.classList.toggle("active", active);
+    item.setAttribute("aria-selected", String(active));
+  });
+  window.setTimeout(() => barcodeLoginForm.elements.barcode?.focus(), 0);
+}
+
+document.querySelector("#logout-button").addEventListener("click", logout);
+
+document.querySelectorAll(".nav-button").forEach((button) => {
+  button.addEventListener("click", () => setSection(button.dataset.section));
+});
+
+async function loadDashboard(line = "") {
+  const requestId = ++dashboardRequestId;
+  try {
+    selectedDashboardLine = line;
+    const result = await api(`/api/dashboard${line ? `?line=${encodeURIComponent(line)}` : ""}`);
+    if (requestId !== dashboardRequestId) return;
+    dashboardSource = result;
+    applySavedDashboardFilters();
+    populateDashboardFilters();
+    pendingDashboardFilters = null;
+    document.querySelector("#dashboard-error").hidden = true;
+    renderDashboard();
+  } catch (error) {
+    if (requestId !== dashboardRequestId) return;
+    showToast(error.message);
+    const message = document.querySelector("#dashboard-error");
+    message.textContent = `Actualisation impossible : ${error.message}. Les données affichées peuvent être anciennes.`;
+    message.hidden = false;
+    fitDashboardTable();
+  }
+}
+
+function filterState() {
+  return { ...dashboardFilters };
+}
+
+function dashboardStorageKey() {
+  const matricule = currentUser?.matricule || "global";
+  return `tc_dashboard_filters_${matricule}`;
+}
+
+function readSavedDashboardFilters() {
+  try {
+    return JSON.parse(localStorage.getItem(dashboardStorageKey()) || "{}");
+  } catch (error) {
+    console.warn("Filtres du tableau de bord ignorés :", error);
+    return {};
+  }
+}
+
+function applySavedDashboardFilters() {
+  if (!pendingDashboardFilters) return;
+  ["project", "version", "coiffe", "reference"].forEach((field) => {
+    const saved = pendingDashboardFilters[field];
+    if (typeof saved === "string" && (field === "project" || !document.querySelector("#detail-section").hidden)) {
+      dashboardFilters[field] = saved;
+    }
+  });
+}
+
+function saveDashboardFilters() {
+  localStorage.setItem(dashboardStorageKey(), JSON.stringify(filterState()));
+}
+
+function resetIdleTimer() {
+  stopIdleTimer();
+  if (!currentUser || appShell.hidden || document.querySelector("#dashboard-section").hidden) return;
+  if (document.body.classList.contains("dashboard-idle")) {
+    document.body.classList.remove("dashboard-idle");
+    fitDashboardTable();
+  }
+  if (localStorage.getItem("tc_dashboard_tv") === "disabled" || document.querySelector("dialog[open]")) return;
+  idleTimer = window.setTimeout(showDashboardIdleScreen, IDLE_DELAY);
+}
+
+function showDashboardIdleScreen() {
+  if (!currentUser || appShell.hidden || document.querySelector("#dashboard-section").hidden ||
+      document.querySelector("dialog[open]")) return;
+  document.body.classList.add("dashboard-idle");
+  fitDashboardTable();
+}
+
+function startIdleTimer() {
+  resetIdleTimer();
+}
+
+function stopIdleTimer() {
+  window.clearTimeout(idleTimer);
+  idleTimer = null;
+}
+
+IDLE_FILTER_EVENTS.forEach((eventName) => {
+  window.addEventListener(eventName, resetIdleTimer, { passive: true });
+});
+
+document.querySelector("#admin-fullscreen-toggle")?.addEventListener("click", () => {
+  const enabled = localStorage.getItem("tc_dashboard_tv") === "disabled";
+  localStorage.setItem("tc_dashboard_tv", enabled ? "enabled" : "disabled");
+  updateFullscreenIdleButton();
+  resetIdleTimer();
+  showToast(enabled ? "Mode TV automatique activé après 5 secondes sur le tableau de bord" : "Mode TV automatique désactivé");
+});
+
+function updateFullscreenIdleButton() {
+  const button = document.querySelector("#admin-fullscreen-toggle");
+  const state = document.querySelector("#admin-fullscreen-state");
+  if (!button || !state) return;
+  const enabled = localStorage.getItem("tc_dashboard_tv") !== "disabled";
+  button.textContent = enabled ? "Désactiver le mode TV" : "Activer le mode TV";
+  state.textContent = enabled ? "Activé" : "Désactivé";
+  state.className = `printer-state ${enabled ? "ready" : ""}`;
+}
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch((error) => {
+      console.warn("Installation de l'application indisponible :", error);
+    });
+  });
+}
+
+function filteredDashboardRows() {
+  if (!dashboardSource) return [];
+  const filters = filterState();
+  return dashboardSource.references.filter((row) =>
+    (!filters.project || row.project === filters.project) &&
+    (!filters.version || row.version === filters.version) &&
+    (!filters.coiffe || row.coiffe === filters.coiffe) &&
+    (!filters.reference || row.reference === filters.reference)
+  );
+}
+
+function fillDashboardSelect(id, rows, field, label, selected) {
+  const values = [...new Set(rows.map((row) => row[field]))].sort((a, b) => a.localeCompare(b, "fr"));
+  const select = document.querySelector(id);
+  select.innerHTML = `<option value="">${label}</option>` +
+    values.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
+  if (values.includes(selected)) select.value = selected;
+}
+
+function populateDashboardFilters() {
+  if (!dashboardSource) return;
+  let rows = dashboardSource.references;
+  [
+    ["project", "Tous les projets"],
+    ["version", "Toutes les versions"],
+    ["coiffe", "Toutes les coiffes"],
+    ["reference", "Toutes les références"],
+  ].forEach(([field, label]) => {
+    fillDashboardSelect(`#detail-${field}`, rows, field, label, dashboardFilters[field]);
+    dashboardFilters[field] = document.querySelector(`#detail-${field}`).value;
+    rows = rows.filter((row) => !dashboardFilters[field] || row[field] === dashboardFilters[field]);
+  });
+}
+
+function renderDashboard() {
+  if (!dashboardSource) return;
+  const rows = filteredDashboardRows();
+  const kpis = {
+    ...dashboardSource.kpis,
+    pieces: rows.reduce((sum, row) => sum + row.stockPieces, 0),
+    boxes: rows.reduce((sum, row) => sum + row.stockBox, 0),
+    completeBoxes: rows.reduce((sum, row) => sum + (row.completeBox || 0), 0),
+    incompleteBoxes: rows.reduce((sum, row) => sum + (row.incompleteBox || 0), 0),
+    inProgressBoxes: rows.reduce((sum, row) => sum + (row.inProgressBox || 0), 0),
+    criticalReferences: rows.filter((row) => row.status === "CRITIQUE").length,
+  };
+  const result = { ...dashboardSource, references: rows, kpis };
+  const kpiMarkup = `
+    <article class="kpi accent-green"><span class="kpi-icon">▣</span><div><span>Total pièces en stock</span><strong>${result.kpis.pieces.toLocaleString("fr-FR")}</strong><small>Stock toutes références</small></div></article>
+    <article class="kpi accent-blue"><span class="kpi-icon">▱</span><div><span>Box en stock</span><strong>${result.kpis.boxes.toLocaleString("fr-FR")}</strong><small>Conditionnements disponibles</small></div></article>
+    <article class="kpi accent-green"><span class="kpi-icon">✓</span><div><span>Chariots complets</span><strong>${result.kpis.completeBoxes.toLocaleString("fr-FR")}</strong><small>Étiquettes prêtes</small></div></article>
+    <article class="kpi accent-red"><span class="kpi-icon">!</span><div><span>Chariots incomplets</span><strong>${result.kpis.incompleteBoxes.toLocaleString("fr-FR")}</strong><small>À compléter ou vérifier</small></div></article>
+    <article class="kpi accent-blue"><span class="kpi-icon">◷</span><div><span>Chariots en cours</span><strong>${result.kpis.inProgressBoxes.toLocaleString("fr-FR")}</strong><small>Traitement en cours</small></div></article>
+    <article class="kpi accent-red"><span class="kpi-icon">⚠</span><div><span>Références critiques</span><strong>${result.kpis.criticalReferences}</strong><small>Stock sous le seuil minimum</small></div></article>
+    <article class="kpi accent-purple"><span class="kpi-icon">⇄</span><div><span>Mouvements du jour</span><strong>${result.kpis.entriesToday + result.kpis.exitsToday}</strong><small>${result.kpis.entriesToday} entrées · ${result.kpis.exitsToday} sorties</small></div></article>
+  `;
+  document.querySelector("#detail-kpis").innerHTML = kpiMarkup;
+
+      document.querySelector("#detail-line-tabs").innerHTML =
+      `<button class="tab ${!selectedDashboardLine ? "active" : ""}" type="button" data-line="">Toutes les lignes</button>` +
+      result.lines.map((item) =>
+        `<button class="tab ${selectedDashboardLine === item ? "active" : ""}" type="button" data-line="${escapeHtml(item)}">${escapeHtml(item)}</button>`
+      ).join("");
+
+    renderDetailTable(result.references);
+    renderStockDashboard();
+    renderDetailDistribution(result.references);
+}
+
+function renderDetailTable(rows) {
+  const pageCount = Math.max(1, Math.ceil(rows.length / DETAIL_PAGE_SIZE));
+  detailPage = Math.min(detailPage, pageCount);
+  const start = (detailPage - 1) * DETAIL_PAGE_SIZE;
+  const pageRows = rows.slice(start, start + DETAIL_PAGE_SIZE);
+  document.querySelector("#detail-stock-table").innerHTML = pageRows.map((row) => `
+      <tr class="row-${row.status.toLowerCase()}">
+        <td><span class="status ${row.status.toLowerCase()}">${escapeHtml(row.status)}</span></td>
+        <td>${escapeHtml(row.line)}</td>
+        <td>${escapeHtml(row.project)}</td>
+        <td>${escapeHtml(row.coiffe)}</td>
+        <td>${escapeHtml(row.reference)}</td>
+        <td><strong>${row.stockPieces}</strong></td>
+        <td>${row.stockBox}</td>
+      </tr>
+    `).join("") || '<tr><td colspan="7">Aucun stock à afficher.</td></tr>';
+  const end = Math.min(start + DETAIL_PAGE_SIZE, rows.length);
+  document.querySelector("#detail-page-summary").textContent =
+    rows.length ? `Affichage de ${start + 1} à ${end} sur ${rows.length} références` : "Aucune référence";
+  document.querySelector("#detail-page-controls").innerHTML = `
+    <button type="button" data-detail-page="${detailPage - 1}" ${detailPage === 1 ? "disabled" : ""}>‹</button>
+    ${Array.from({ length: pageCount }, (_, index) => index + 1)
+      .filter((page) => page === 1 || page === pageCount || Math.abs(page - detailPage) <= 2)
+      .map((page) => `<button type="button" class="${page === detailPage ? "active" : ""}" data-detail-page="${page}">${page}</button>`)
+      .join("")}
+    <button type="button" data-detail-page="${detailPage + 1}" ${detailPage === pageCount ? "disabled" : ""}>›</button>
+  `;
+}
+
+function renderDetailDistribution(rows) {
+  const counts = { NORMAL: 0, ALERTE: 0, CRITIQUE: 0 };
+  rows.forEach((row) => counts[row.status]++);
+  const total = rows.length;
+  const normalEnd = total ? counts.NORMAL / total * 100 : 0;
+  const alertEnd = normalEnd + (total ? counts.ALERTE / total * 100 : 0);
+  document.querySelector("#detail-status-donut").style.background =
+    `conic-gradient(#16a34a 0 ${normalEnd}%, #f59e0b ${normalEnd}% ${alertEnd}%, #dc2626 ${alertEnd}% 100%)`;
+  document.querySelector("#detail-status-donut").innerHTML =
+    `<strong>${total.toLocaleString("fr-FR")}</strong><small>Total</small>`;
+  document.querySelector("#detail-status-legend").innerHTML = [
+    ["NORMAL", "Stock OK", "#16a34a"],
+    ["ALERTE", "Stock faible", "#f59e0b"],
+    ["CRITIQUE", "Stock critique", "#dc2626"],
+  ].map(([status, label, color]) => `
+    <div class="project-legend-row">
+      <span><i style="background:${color}"></i>${label}</span>
+      <strong>${total ? (counts[status] / total * 100).toFixed(1) : "0.0"}%</strong>
+      <small>${counts[status]}</small>
+    </div>
+  `).join("");
+  const healthIcon = document.querySelector(".detail-health-card .health-icon");
+  const healthMessage = document.querySelector("#detail-health-message");
+  if (counts.CRITIQUE) {
+    healthIcon.textContent = "!";
+    healthIcon.classList.add("warning");
+    healthMessage.textContent = `${counts.CRITIQUE} référence(s) critique(s) à traiter`;
+  } else if (counts.ALERTE) {
+    healthIcon.textContent = "⚠";
+    healthIcon.classList.add("warning");
+    healthMessage.textContent = `${counts.ALERTE} référence(s) en alerte`;
+  } else {
+    healthIcon.textContent = "✓";
+    healthIcon.classList.remove("warning");
+    healthMessage.textContent = "Situation sous contrôle";
+  }
+}
+
+document.querySelectorAll(".detail-filters select").forEach((select) => {
+  select.addEventListener("change", () => {
+    detailPage = 1;
+    ["project", "version", "coiffe", "reference"].forEach((field) => {
+      dashboardFilters[field] = document.querySelector(`#detail-${field}`).value;
+    });
+    populateDashboardFilters();
+    saveDashboardFilters();
+    renderDashboard();
+  });
+});
+
+document.querySelector("#reset-detail-filters").addEventListener("click", () => {
+  dashboardFilters = { project: "", version: "", coiffe: "", reference: "" };
+  saveDashboardFilters();
+  populateDashboardFilters();
+  renderDashboard();
+});
+
+document.querySelectorAll("[data-open-section]").forEach((button) => {
+  button.addEventListener("click", () => setSection(button.dataset.openSection));
+});
+
+document.querySelector("#detail-back-dashboard").addEventListener("click", () => setSection("dashboard"));
+
+const fullscreenButton = document.querySelector("#fullscreen-dashboard");
+async function toggleDashboardFullscreen() {
+  try {
+    if (!document.fullscreenElement) {
+      await document.documentElement.requestFullscreen();
+    } else {
+      await document.exitFullscreen();
+    }
+  } catch (error) {
+    showToast("Plein écran indisponible : utilisez F11 dans Chrome.");
+  }
+}
+fullscreenButton.addEventListener("click", toggleDashboardFullscreen);
+document.querySelector("#dashboard-menu-button").addEventListener("click", (event) => {
+  const open = !document.body.classList.contains("dashboard-menu-open");
+  document.body.classList.toggle("dashboard-menu-open", open);
+  event.currentTarget.setAttribute("aria-pressed", String(open));
+  event.currentTarget.textContent = open ? "× Fermer" : "☰ Menu";
+  resetIdleTimer();
+  fitDashboardTable();
+});
+document.addEventListener("fullscreenchange", () => {
+  const active = Boolean(document.fullscreenElement);
+  document.body.classList.toggle("dashboard-fullscreen", active && !document.querySelector("#dashboard-section").hidden);
+  fullscreenButton.textContent = active ? "⛶ Quitter le plein écran" : "⛶ Plein écran";
+  fullscreenButton.setAttribute("aria-pressed", String(active));
+  resetIdleTimer();
+  fitDashboardTable();
+});
+
+function renderStockDashboard() {
+  const projectTotals = new Map();
+  dashboardSource.references.forEach((row) => {
+    projectTotals.set(row.project, (projectTotals.get(row.project) || 0) + row.stockPieces);
+  });
+  const totalStock = [...projectTotals.values()].reduce((sum, quantity) => sum + quantity, 0);
+  const projects = [["", totalStock], ...[...projectTotals].sort(([a], [b]) => a.localeCompare(b, "fr"))];
+  document.querySelector("#dashboard-project-buttons").innerHTML = projects.map(([project, quantity]) => `
+    <button type="button" class="stock-project-button ${dashboardFilters.project === project ? "active" : ""}"
+            data-dashboard-project="${escapeHtml(project)}" aria-pressed="${dashboardFilters.project === project}">
+      <span>${escapeHtml(project || "Tous les projets")}</span>
+      <small>${quantity.toLocaleString("fr-FR")} pièces</small>
+    </button>
+  `).join("");
+  const rows = dashboardSource.references.filter((row) =>
+    row.stockPieces > 0 && (!dashboardFilters.project || row.project === dashboardFilters.project)
+  );
+  const matrix = new Map();
+  rows.forEach((row) => {
+    const key = JSON.stringify([row.coiffe, row.version]);
+    if (!matrix.has(key)) {
+      matrix.set(key, {
+        coiffe: row.coiffe,
+        version: row.version,
+        stockPieces: 0,
+        completePieces: 0,
+        incompletePieces: 0,
+        inProgressPieces: 0,
+      });
+    }
+    const cell = matrix.get(key);
+    cell.stockPieces += row.stockPieces;
+    cell.completePieces += row.completePieces || 0;
+    cell.incompletePieces += row.incompletePieces || 0;
+    cell.inProgressPieces += row.inProgressPieces || 0;
+  });
+  const matrixRows = [...matrix.values()];
+  const versions = [...new Set(matrixRows.map((row) => row.version))]
+    .sort((a, b) => a.localeCompare(b, "fr", { numeric: true }));
+  const coiffes = [...new Set(matrixRows.map((row) => row.coiffe))]
+    .sort((a, b) => a.localeCompare(b, "fr", { numeric: true }));
+  const referenceCount = new Set(
+    rows.map((row) => `${row.project}|${row.version}|${row.coiffe}|${row.reference}`)
+  ).size;
+  const total = rows.reduce((sum, row) => sum + row.stockPieces, 0);
+  document.querySelector("#dashboard-project-title").textContent = dashboardFilters.project || "Tous les projets";
+  document.querySelector("#dashboard-stock-summary").innerHTML = `
+    <article class="stock-total-card"><span>Quantité totale en stock</span><strong>${total.toLocaleString("fr-FR")} <small>pièces</small></strong></article>
+    ${[
+      ["complet", "Chariots complets", "completeBox"],
+      ["incomplet", "Chariots incomplets", "incompleteBox"],
+      ["en-cours", "En cours de traitement", "inProgressBox"],
+    ].map(([style, label, key]) => `
+      <article class="stock-count-card ${style}"><span>${label}</span><strong>${rows.reduce((sum, row) => sum + (row[key] || 0), 0).toLocaleString("fr-FR")}</strong></article>
+    `).join("")}
+  `;
+  document.querySelector("#dashboard-reference-count").textContent =
+    `${coiffes.length} coiffe${coiffes.length > 1 ? "s" : ""} · ${versions.length} version${versions.length > 1 ? "s" : ""} · ${referenceCount} référence${referenceCount > 1 ? "s" : ""} en stock`;
+  const table = document.querySelector(".stock-board-table");
+  if (!coiffes.length || !versions.length) {
+    table.innerHTML = `
+      <caption class="stock-table-caption">Matrice des quantités en stock par coiffe verticale et version horizontale.</caption>
+      <tbody><tr><td colspan="2" class="empty-state">Aucune référence en stock pour ce projet.</td></tr></tbody>
+    `;
+  } else {
+    table.innerHTML = `
+      <caption class="stock-table-caption">Matrice des quantités en stock par coiffe verticale et version horizontale.</caption>
+      <colgroup><col class="matrix-coiffe-column" />${versions.map(() => "<col />").join("")}</colgroup>
+      <thead>
+        <tr>
+          <th scope="col">Coiffe</th>
+          ${versions.map((version) => `<th scope="col" class="matrix-version">${escapeHtml(version)}</th>`).join("")}
+        </tr>
+      </thead>
+      <tbody>${coiffes.map((coiffe) => `
+        <tr>
+          <th scope="row" class="matrix-coiffe">${escapeHtml(coiffe)}</th>
+          ${versions.map((version) => {
+            const cell = matrixRows.find((row) => row.coiffe === coiffe && row.version === version);
+            if (!cell) return '<td class="matrix-empty">—</td>';
+            const statusCount = [
+              cell.completePieces,
+              cell.incompletePieces,
+              cell.inProgressPieces,
+            ].filter((quantity) => quantity > 0).length;
+            return `
+              <td class="matrix-quantity-cell">
+                <div class="matrix-status-list matrix-status-count-${statusCount}">
+                  ${cell.completePieces ? `<span class="matrix-status-complete"><strong>${cell.completePieces.toLocaleString("fr-FR")}</strong><small>Complet</small></span>` : ""}
+                  ${cell.incompletePieces ? `<span class="matrix-status-incomplete"><strong>${cell.incompletePieces.toLocaleString("fr-FR")}</strong><small>Incomplet</small></span>` : ""}
+                </div>
+              </td>
+            `;
+          }).join("")}
+        </tr>
+      `).join("")}</tbody>
+      <tfoot>
+        <tr>
+          <th scope="row">Total pièces en stock</th>
+          <td id="dashboard-stock-total" colspan="${versions.length}" class="stock-quantity">${total.toLocaleString("fr-FR")}</td>
+        </tr>
+      </tfoot>
+    `;
+  }
+  document.querySelector("#dashboard-updated").textContent =
+    `Actualisé à ${new Date().toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })} · Stock actuel uniquement`;
+  fitDashboardTable();
+}
+
+document.querySelector("#dashboard-project-buttons").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-dashboard-project]");
+  if (!button) return;
+  dashboardFilters = { project: button.dataset.dashboardProject, version: "", coiffe: "", reference: "" };
+  detailPage = 1;
+  populateDashboardFilters();
+  saveDashboardFilters();
+  renderDashboard();
+  document.querySelector(".stock-project-button.active").focus({ preventScroll: true });
+  resetIdleTimer();
+});
+
+function fitDashboardTable() {
+  const section = document.querySelector("#dashboard-section");
+  if (section.hidden || appShell.hidden) return;
+  const bottomInset = parseFloat(getComputedStyle(appShell).paddingBottom) || 0;
+  section.style.height = `${Math.max(0, window.innerHeight - section.getBoundingClientRect().top - bottomInset - 12)}px`;
+  const viewport = section.querySelector(".stock-board-table-wrap");
+  const table = section.querySelector(".stock-board-table");
+  const tvMode = document.body.classList.contains("dashboard-idle");
+  const maxFont = tvMode ? Math.min(44, Math.max(28, Math.floor(window.innerWidth / 52))) : 22;
+  const rowCount = table.querySelectorAll("tbody tr").length || 1;
+  const headerHeight = table.querySelector("thead")?.getBoundingClientRect().height || 40;
+  const availableRowHeight = Math.max(28, (viewport.clientHeight - headerHeight) / rowCount);
+  viewport.classList.toggle("stock-table-dense", rowCount > 8);
+  let font = maxFont;
+  for (; font >= 6; font--) {
+    viewport.style.setProperty("--stock-table-font", `${font}px`);
+    viewport.style.setProperty("--stock-row-padding", `${Math.max(1, Math.floor(font * 0.3))}px`);
+    const statusNumberSize = Math.max(18, Math.min(
+      tvMode ? 64 : (rowCount <= 4 ? 44 : 54),
+      Math.floor(availableRowHeight * 0.48)
+    ));
+    const statusLabelSize = Math.max(9, Math.min(
+      rowCount <= 4 ? 14 : 18,
+      Math.floor(availableRowHeight * 0.12)
+    ));
+    viewport.style.setProperty("--matrix-status-number-size", `${statusNumberSize}px`);
+    viewport.style.setProperty("--matrix-status-label-size", `${statusLabelSize}px`);
+    viewport.style.setProperty("--matrix-status-min-height", `${Math.max(28, Math.floor(availableRowHeight * 0.72))}px`);
+    const bodyRows = [...table.querySelectorAll("tbody tr")];
+    const contentHeight = (table.querySelector("thead")?.getBoundingClientRect().height || 0)
+      + bodyRows.reduce((sum, row) => sum + row.getBoundingClientRect().height, 0)
+      + (table.querySelector("tfoot")?.getBoundingClientRect().height || 0);
+    if (contentHeight <= viewport.clientHeight) break;
+  }
+  document.querySelector("#dashboard-reading-hint").textContent = font < 14
+    ? "Affichage dense : sélectionnez un projet pour agrandir les caractères."
+    : tvMode
+      ? "Mode TV · Bougez la souris ou cliquez pour retrouver les commandes."
+      : "Mode TV après 5 secondes sans interaction · Bougez la souris pour retrouver les commandes.";
+}
+
+window.addEventListener("resize", fitDashboardTable);
+
+function startDashboardRefresh() {
+  stopDashboardRefresh();
+  dashboardTimer = window.setInterval(() => loadDashboard(selectedDashboardLine), 30000);
+}
+
+function stopDashboardRefresh() {
+  if (dashboardTimer) window.clearInterval(dashboardTimer);
+  dashboardTimer = null;
+}
+
+document.querySelector("#export-dashboard-ppt").addEventListener("click", async () => {
+  const button = document.querySelector("#export-dashboard-ppt");
+  button.disabled = true;
+  button.textContent = "Génération du rapport...";
+  try {
+    const params = new URLSearchParams();
+    if (selectedDashboardLine) params.set("line", selectedDashboardLine);
+    const filters = filterState();
+    Object.entries(filters).forEach(([key, value]) => {
+      if (value) params.set(key, value);
+    });
+    const response = await fetch(
+      `/api/dashboard/report.pptx${params.toString() ? `?${params}` : ""}`,
+      { headers: { "Authorization": `Bearer ${token}` } }
+    );
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || "Export PowerPoint impossible");
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `rapport-stock-${new Date().toISOString().slice(0, 10)}.pptx`;
+    link.click();
+    URL.revokeObjectURL(url);
+    showToast("Rapport PowerPoint généré");
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Exporter rapport PowerPoint";
+  }
+});
+
+document.querySelector("#detail-line-tabs").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-line]");
+  if (!button) return;
+  loadDashboard(button.dataset.line);
+});
+
+document.querySelector("#detail-page-controls").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-detail-page]");
+  if (!button || button.disabled) return;
+  detailPage = Number(button.dataset.detailPage);
+  renderDetailTable(filteredDashboardRows());
+});
+
+async function loadPrintCascade() {
+  await loadSelect("/api/referentiel/projects", "project");
+  await loadVersions();
+  await loadPrinterStatus();
+  loadPrintedLabels();
+}
+
+async function loadPrinterStatus() {
+  try {
+    const status = await api("/api/printer/status");
+    kyoceraPrinterEnabled = Boolean(status.enabled && status.configured);
+    printerModelName = status.model || "Kyocera 1060";
+    printerFormatName = status.default_format || "A5_PAYSAGE";
+  } catch (error) {
+    kyoceraPrinterEnabled = false;
+  }
+}
+
+async function loadSelect(path, name) {
+  const values = await api(path);
+  const select = document.querySelector(`[name="${name}"]`);
+  select.innerHTML = `<option value="">Sélectionner</option>` +
+    values.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
+}
+
+async function loadVersions() {
+  const printForm = document.querySelector("#print-form");
+  const project = printForm.elements.project.value;
+  const versions = project
+    ? await api(`/api/referentiel/versions?project=${encodeURIComponent(project)}`)
+    : [];
+  printForm.elements.version.innerHTML = `<option value="">Sélectionner</option>` +
+    versions.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
+  printForm.elements.coiffe.innerHTML = '<option value="">Sélectionner</option>';
+  printForm.elements.reference.innerHTML = '<option value="">Sélectionner</option>';
+}
+
+async function loadCoiffes() {
+  const printForm = document.querySelector("#print-form");
+  const project = printForm.elements.project.value;
+  const version = printForm.elements.version.value;
+  const values = project && version
+    ? await api(`/api/referentiel/coiffes?project=${encodeURIComponent(project)}&version=${encodeURIComponent(version)}`)
+    : [];
+  printForm.elements.coiffe.innerHTML = `<option value="">Sélectionner</option>` +
+    values.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
+  printForm.elements.reference.innerHTML = '<option value="">Sélectionner</option>';
+}
+
+async function loadReferences() {
+  const printForm = document.querySelector("#print-form");
+  const project = printForm.elements.project.value;
+  const version = printForm.elements.version.value;
+  const coiffe = printForm.elements.coiffe.value;
+  const values = project && version && coiffe
+    ? await api(`/api/referentiel/references?project=${encodeURIComponent(project)}&version=${encodeURIComponent(version)}&coiffe=${encodeURIComponent(coiffe)}`)
+    : [];
+  printForm.elements.reference.innerHTML = `<option value="">Sélectionner</option>` +
+    values.map((value) => `<option value="${value.id}">${escapeHtml(value.reference)} — Cstd ${value.conditionnement_std}</option>`).join("");
+}
+
+const printForm = document.querySelector("#print-form");
+printForm.elements.project.addEventListener("change", loadVersions);
+printForm.elements.version.addEventListener("change", loadCoiffes);
+printForm.elements.coiffe.addEventListener("change", loadReferences);
+
+printForm.elements.project.addEventListener("change", updatePrintIdentity);
+printForm.elements.version.addEventListener("change", updatePrintIdentity);
+printForm.elements.coiffe.addEventListener("change", updatePrintIdentity);
+printForm.elements.reference.addEventListener("change", () => {
+  updatePrintIdentity();
+  if (printForm.elements.reference.value && printForm.elements.quantity.value) previewLabels();
+});
+printForm.elements.quantity.addEventListener("input", () => {
+  if (printForm.elements.reference.value && printForm.elements.quantity.value) previewLabels();
+});
+
+document.querySelector("#print-reset").addEventListener("click", () => {
+  printForm.reset();
+  loadPrintCascade();
+  updatePrintIdentity();
+});
+
+function updatePrintIdentity() {
+  document.querySelector("#print-status").classList.toggle(
+    "ready",
+    Boolean(printForm.elements.reference.value && printForm.elements.quantity.value)
+  );
+}
+
+function setPrintConfirmMode(mode) {
+  const title = document.querySelector("#print-confirm-title");
+  const subtitle = document.querySelector("#print-confirm-subtitle");
+  const submit = document.querySelector("#print-confirm-submit");
+  if (mode === "reprint" && kyoceraPrinterEnabled) {
+    title.textContent = "Réimprimer l'étiquette";
+    subtitle.textContent = "A5 paysage 210 × 148 mm. L'étiquette conserve son ID unique.";
+    submit.textContent = "Réimprimer directement";
+  } else if (mode === "reprint") {
+    title.textContent = "Réimprimer une étiquette";
+    subtitle.textContent = "A5 paysage 210 × 148 mm. Génération du PDF sans changement d'ID.";
+    submit.textContent = "Télécharger le PDF A5";
+  } else {
+    title.textContent = "Confirmer le PDF A5";
+    subtitle.textContent = "210 × 148 mm, paysage.";
+    submit.textContent = kyoceraPrinterEnabled
+      ? "Imprimer directement"
+      : "Télécharger le PDF A5";
+  }
+}
+
+async function loadPrintedLabels() {
+  try {
+    const rows = await api("/api/labels?limit=200");
+    document.querySelector("#printed-labels-list").innerHTML = rows.map((row) => `
+      <tr>
+        <td><strong class="reference-code">${escapeHtml(row.id_unique)}</strong></td>
+        <td>${formatDateTime(row.date_impression)}</td>
+        <td>${escapeHtml(row.projet)}</td>
+        <td>${escapeHtml(row.version)}</td>
+        <td>${escapeHtml(row.coiffe)}</td>
+        <td>${escapeHtml(row.reference)}</td>
+        <td>${row.quantite}</td>
+        <td>${row.label_width_mm && row.label_height_mm ? `${row.label_width_mm} × ${row.label_height_mm} mm` : "Ancien format"}</td>
+        <td>${escapeHtml(row.operateur_impression || "—")}</td>
+        <td><span class="status ${row.statut === "SORTIE" ? "alerte" : "normal"}">${escapeHtml(row.statut)}</span></td>
+        <td><button class="small" type="button" data-reprint="${escapeHtml(row.id_unique)}">Réimprimer</button></td>
+      </tr>
+    `).join("") || '<tr><td colspan="11">Aucune étiquette imprimée.</td></tr>';
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+document.querySelector("#labels-history-refresh").addEventListener("click", loadPrintedLabels);
+document.querySelector("#printed-labels-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-reprint]");
+  if (!button) return;
+  const printer = await loadPrinterConfigForConfirmation();
+  if (!printer) return;
+  setPrintConfirmMode("reprint");
+  const dialog = document.querySelector("#print-confirm-dialog");
+  document.querySelector("#print-confirm-details").innerHTML = `
+    <div><span>Nombre d'étiquettes</span><strong>1</strong></div>
+    <div><span>ID unique</span><strong>${escapeHtml(button.dataset.reprint)}</strong></div>
+    <div><span>Dimensions</span><strong>${printer.label_width_mm} × ${printer.label_height_mm} mm</strong></div>
+    <div class="${kyoceraPrinterEnabled ? "printer-ready" : "printer-pdf"}">
+      <span>Mode d'impression</span>
+      <strong id="print-confirm-printer-name">${kyoceraPrinterEnabled ? "Choisissez l'imprimante 1 ou 2 ci-dessous" : "PDF A5 — impression directe disponible après configuration"}</strong>
+    </div>
+  `;
+  dialog.showModal();
+  const decision = await new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
+  });
+  if (decision !== "confirm") return;
+  try {
+    const response = await fetch(`/api/admin/labels/${encodeURIComponent(button.dataset.reprint)}/reprint`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+      body: JSON.stringify({
+        preserve: true,
+        direct: kyoceraPrinterEnabled,
+        printerId: kyoceraPrinterEnabled ? document.querySelector("#print-printer-select").value : undefined,
+      }),
+    });
+    if (!response.ok) throw new Error((await response.json()).error || "Réimpression impossible");
+    if (kyoceraPrinterEnabled && (response.headers.get("content-type") || "").includes("application/json")) {
+      const result = await response.json();
+      showToast(`Étiquette envoyée à ${result.printer} — ${result.id}`);
+      loadPrintedLabels();
+      return;
+    }
+    await downloadLabelPdf(response, `duplicata-${button.dataset.reprint}.pdf`);
+    showToast("Duplicata A5 généré — à imprimer avec le pilote sélectionné");
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+async function previewLabels() {
+  const formData = new FormData(printForm);
+  const articleId = formData.get("reference");
+  const quantity = formData.get("quantity");
+  if (!articleId || !quantity) {
+    showToast("Sélectionnez une référence et une quantité");
+    return;
+  }
+  try {
+    const result = await api("/api/labels/preview", {
+      method: "POST",
+      body: JSON.stringify({ articleId: Number(articleId), quantity: Number(quantity) }),
+    });
+    let message = `${result.complete} étiquette(s) complète(s) de ${result.cstd}`;
+    if (result.remainder) message += ` + 1 étiquette reliquat de ${result.remainder}`;
+    document.querySelector("#print-status").innerHTML =
+      `<span>✓</span><div><strong>Prêt pour l'impression</strong><small>${escapeHtml(message)}</small></div>`;
+    updatePrintIdentity();
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+printForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(printForm);
+  const articleId = formData.get("reference");
+  const quantity = Number(formData.get("quantity"));
+  if (!articleId || !quantity) {
+    showToast("Sélectionnez une référence et une quantité");
+    return;
+  }
+
+  let preview;
+  try {
+    preview = await api("/api/labels/preview", {
+      method: "POST",
+      body: JSON.stringify({ articleId: Number(articleId), quantity }),
+    });
+  } catch (error) {
+    showToast(error.message);
+    return;
+  }
+
+  const printer = await loadPrinterConfigForConfirmation();
+  if (!printer) return;
+  setPrintConfirmMode("print");
+  const dialog = document.querySelector("#print-confirm-dialog");
+  document.querySelector("#print-confirm-details").innerHTML = `
+    <div><span>Nombre d'étiquettes</span><strong>${preview.labels.length}</strong></div>
+    <div><span>Quantité totale</span><strong>${quantity} pièces</strong></div>
+    <div><span>Conditionnement</span><strong>${preview.cstd} pièces / étiquette</strong></div>
+    <div><span>Référence</span><strong>${escapeHtml(preview.article.reference)}</strong></div>
+    <div><span>Dimensions</span><strong>${printer.label_width_mm} × ${printer.label_height_mm} mm</strong></div>
+    <div class="${kyoceraPrinterEnabled ? "printer-ready" : "printer-pdf"}">
+      <span>Mode d'impression</span>
+      <strong id="print-confirm-printer-name">${kyoceraPrinterEnabled ? "Choisissez l'imprimante 1 ou 2 ci-dessous" : "PDF A5 — impression directe disponible après configuration"}</strong>
+    </div>
+    ${preview.remainder ? `<p class="remainder-note">Inclut 1 étiquette reliquat de ${preview.remainder} pièce(s).</p>` : ""}
+  `;
+  dialog.showModal();
+  const decision = await new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
+  });
+  if (decision !== "confirm") return;
+  const confirmed = true;
+
+  try {
+    const response = await fetch("/api/labels/print", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        articleId: Number(articleId),
+        quantity,
+        format: printerFormatName,
+        confirmed,
+        direct: kyoceraPrinterEnabled,
+        printerId: kyoceraPrinterEnabled ? document.querySelector("#print-printer-select").value : undefined,
+      }),
+    });
+    if (!response.ok) {
+      const body = await response.json();
+      throw new Error(body.error || "Erreur d'impression");
+    }
+    if (kyoceraPrinterEnabled && (response.headers.get("content-type") || "").includes("application/json")) {
+      const result = await response.json();
+      showToast(`${result.labels} étiquette(s) envoyée(s) à ${result.printer}`);
+      document.querySelector("#print-status").innerHTML =
+        `<span>✓</span><div><strong>Impression directe terminée</strong><small>${result.labels} étiquette(s) envoyée(s) à ${escapeHtml(result.printer)}</small></div>`;
+      loadPrintedLabels();
+      return;
+    }
+    await downloadLabelPdf(response, "etiquettes-decoupe-a5.pdf");
+    showToast("PDF A5 généré — à imprimer avec le pilote sélectionné");
+    loadPrintedLabels();
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+async function loadPrinterConfigForConfirmation() {
+  try {
+    const config = await api("/api/printer/status");
+    kyoceraPrinterEnabled = config.printers.some((printer) => printer.enabled);
+    printerFormatName = config.default_format;
+    const select = document.querySelector("#print-printer-select");
+    document.querySelector("#print-printer-field").hidden = !kyoceraPrinterEnabled;
+    select.required = kyoceraPrinterEnabled;
+    select.disabled = !kyoceraPrinterEnabled;
+    select.replaceChildren(new Option("Sélectionnez l'imprimante 1 ou 2", ""));
+    for (const printer of config.printers) {
+      const option = new Option(
+        `${printer.name} — ${printer.model} — ${printer.ip_address || "Non configurée"}:${printer.port}`,
+        printer.id,
+      );
+      option.disabled = !printer.enabled;
+      select.add(option);
+    }
+    return config;
+  } catch (error) {
+    showToast(error.message);
+    return null;
+  }
+}
+
+document.querySelector("#print-printer-select").addEventListener("change", (event) => {
+  document.querySelector("#print-confirm-printer-name").textContent =
+    event.target.selectedOptions[0].textContent;
+});
+
+async function downloadLabelPdf(response, filename) {
+  if (!(response.headers.get("content-type") || "").includes("application/pdf")) {
+    throw new Error("Le serveur n'a pas renvoyé un document PDF.");
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+document.querySelectorAll(".mode-button[data-mode]").forEach((button) => {
+  button.addEventListener("click", () => {
+    scanMode = button.dataset.mode;
+    document.querySelectorAll(".mode-button[data-mode]").forEach((item) => {
+      item.classList.toggle("active", item === button);
+      item.setAttribute("aria-pressed", String(item === button));
+    });
+    document.querySelector("#scan-mode-label").textContent =
+      scanMode === "ENTREE" ? "Entrée magasin" : "Sortie couture";
+    document.querySelector("#scan-entry-status").hidden = scanMode !== "ENTREE";
+    document.querySelector("#scan-input").focus();
+  });
+});
+
+const scanForm = document.querySelector("#scan-form");
+const scanInput = document.querySelector("#scan-input");
+const scanFeedback = document.querySelector("#scan-feedback");
+let scanInProgress = false;
+let scanAutoTimer = null;
+let scanCorrectionMode = false;
+const scanCommandCodes = new Set([
+  "TCMD-MODIFIER", "TCMD-COMPLET", "TCMD-INCOMPLET", "TCMD-ENCOURS",
+  "TCMD-ANNULER", "TCMD-ENTREE", "TCMD-SORTIE",
+]);
+
+function isAutomaticScanCode(code) {
+  return /^TC-[0-9A-F]{12}$/i.test(code) || scanCommandCodes.has(code.toUpperCase());
+}
+
+function handleScanCommand(rawCode, source) {
+  const code = rawCode.toUpperCase();
+  if (!code.startsWith("TCMD-")) return false;
+  source.value = "";
+  if (statusUpdateInProgress || scanInProgress) {
+    showToast("Traitement en cours. Attendez le résultat puis scannez à nouveau la commande.");
+    source.focus();
+    return true;
+  }
+  const statusCommands = {
+    "TCMD-COMPLET": "COMPLET",
+    "TCMD-INCOMPLET": "INCOMPLET",
+    "TCMD-ENCOURS": "EN_COURS",
+  };
+  if (entryStatusDialog.open) {
+    if (code === "TCMD-ANNULER") {
+      entryStatusDialog.close("cancel");
+    } else if (statusCommands[code]) {
+      entryStatusForm.querySelector(`input[value="${statusCommands[code]}"]`).checked = true;
+      entryStatusForm.requestSubmit();
+    } else {
+      document.querySelector("#entry-status-feedback").textContent =
+        "Scannez COMPLET, INCOMPLET, EN COURS ou ANNULER.";
+      statusCommandInput.focus();
+    }
+    return true;
+  }
+  if (code === "TCMD-MODIFIER") {
+    scanCorrectionMode = true;
+    setScanFeedback("neutral", "Modification : scannez l'ID du chariot, puis son nouveau statut.");
+  } else if (code === "TCMD-ANNULER" || code === "TCMD-ENTREE" || code === "TCMD-SORTIE") {
+    scanCorrectionMode = false;
+    pendingHistoryEditCode = "";
+    if (code !== "TCMD-ANNULER") {
+      document.querySelector(code === "TCMD-ENTREE" ? "#mode-entree" : "#mode-sortie").click();
+    }
+    setScanFeedback("neutral", `Prêt pour la lecture — ${scanMode === "ENTREE" ? "Entrée magasin" : "Sortie couture"}`);
+  } else {
+    setScanFeedback("error", "Scannez MODIFIER puis l'ID du chariot avant le nouveau statut.");
+  }
+  scanInput.focus();
+  return true;
+}
+
+document.querySelector("#scan-entry-status").addEventListener("change", () => {
+  scanInput.focus();
+});
+
+function setScanFeedback(type, message) {
+  scanFeedback.className = `scan-feedback ${type}`;
+  scanFeedback.textContent = message;
+  const submitButton = document.querySelector(".scan-submit");
+  submitButton.classList.remove("success", "error");
+  if (type !== "neutral") submitButton.classList.add(type);
+  scanInput.classList.remove("valid", "invalid");
+  if (type !== "neutral") scanInput.classList.add(type === "success" ? "valid" : "invalid");
+  const visualStatus = document.querySelector(".scanner-status");
+  visualStatus.className = `scanner-status ${type}`;
+  visualStatus.querySelector("span").textContent = type === "success" ? "✓" : type === "neutral" ? "ⓘ" : "!";
+}
+
+scanForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  window.clearTimeout(scanAutoTimer);
+  const code = new FormData(scanForm).get("code").trim();
+  if (!code) {
+    scanInput.setAttribute("aria-invalid", "true");
+    setScanFeedback("error", "Scannez ou saisissez un code-barres avant de valider.");
+    scanInput.focus();
+    return;
+  }
+
+  if (handleScanCommand(code, scanInput)) return;
+
+  if (scanInProgress) {
+    setScanFeedback("error", "Un scan est en cours. Attendez son résultat puis validez à nouveau.");
+    scanInput.focus();
+    return;
+  }
+
+  scanInput.removeAttribute("aria-invalid");
+  const mode = scanMode;
+  const processingStatus = mode === "ENTREE" ? new FormData(scanForm).get("scanEntryStatus") : null;
+  scanInProgress = true;
+  try {
+    if (scanCorrectionMode) {
+      document.querySelector("#scan-history-search").value = code;
+      pendingHistoryEditCode = code.toUpperCase();
+      scanInput.value = "";
+      await loadScanHistory();
+      return;
+    }
+    const success = await processStockScan(code, mode, processingStatus);
+    if (success) {
+      if (scanInput.value.trim() === code) scanInput.value = "";
+      const selectedStatus = scanForm.querySelector('input[name="scanEntryStatus"]:checked');
+      if (mode === "ENTREE" && selectedStatus?.value === processingStatus) {
+        scanForm.querySelector('input[name="scanEntryStatus"][value="COMPLET"]').checked = true;
+      }
+    }
+  } finally {
+    scanInProgress = false;
+    if (!entryStatusDialog.open) {
+      scanInput.focus();
+      if (scanInput.value.trim() === code) scanInput.select();
+    }
+  }
+});
+
+const entryStatusDialog = document.querySelector("#entry-status-dialog");
+const entryStatusForm = document.querySelector("#entry-status-form");
+const entryStatusCode = document.querySelector("#entry-status-code");
+let pendingEntryCode = "";
+let statusReturnFocus = scanInput;
+let statusUpdateInProgress = false;
+const statusCommandInput = document.querySelector("#status-command-input");
+let statusCommandTimer = null;
+
+function openStatusChangeDialog(code, currentStatus, currentDescription = "", returnFocus = scanInput) {
+  pendingEntryCode = code;
+  statusReturnFocus = scanCorrectionMode ? scanInput : returnFocus;
+  entryStatusCode.textContent = code;
+  entryStatusForm.reset();
+  const statusInput = entryStatusForm.querySelector(`input[name="processingStatus"][value="${currentStatus || "EN_COURS"}"]`);
+  if (statusInput) statusInput.checked = true;
+  entryStatusForm.elements.statusDescription.value = currentDescription || "";
+  document.querySelector("#entry-status-feedback").textContent = "";
+  entryStatusDialog.showModal();
+  statusCommandInput.focus();
+}
+
+document.querySelector("#entry-status-cancel").addEventListener("click", () => {
+  if (statusUpdateInProgress) return;
+  entryStatusDialog.close("cancel");
+});
+
+entryStatusDialog.addEventListener("cancel", (event) => {
+  if (statusUpdateInProgress) event.preventDefault();
+});
+
+entryStatusDialog.addEventListener("close", () => {
+  window.clearTimeout(statusCommandTimer);
+  pendingEntryCode = "";
+  scanCorrectionMode = false;
+  statusReturnFocus.focus();
+  if (statusReturnFocus.id === "scan-history-search") statusReturnFocus.select();
+});
+
+entryStatusForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(entryStatusForm);
+  const processingStatus = formData.get("processingStatus");
+  if (statusUpdateInProgress || !processingStatus || !pendingEntryCode) return;
+
+  const code = pendingEntryCode;
+  const description = formData.get("statusDescription")?.trim() || "";
+  statusUpdateInProgress = true;
+  entryStatusForm.querySelectorAll("button").forEach((button) => button.disabled = true);
+  try {
+    if (await changeProcessingStatus(code, processingStatus, description)) {
+      entryStatusDialog.close("confirm");
+    } else {
+      statusCommandInput.focus();
+      statusCommandInput.select();
+    }
+  } finally {
+    statusUpdateInProgress = false;
+    entryStatusForm.querySelectorAll("button").forEach((button) => button.disabled = false);
+  }
+});
+
+statusCommandInput.addEventListener("input", () => {
+  window.clearTimeout(statusCommandTimer);
+  if (scanCommandCodes.has(statusCommandInput.value.trim().toUpperCase())) {
+    statusCommandTimer = window.setTimeout(
+      () => handleScanCommand(statusCommandInput.value.trim(), statusCommandInput), 200
+    );
+  }
+});
+
+statusCommandInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  window.clearTimeout(statusCommandTimer);
+  if (!handleScanCommand(statusCommandInput.value.trim(), statusCommandInput)) {
+    document.querySelector("#entry-status-feedback").textContent =
+      "Scannez un code de commande de statut ou ANNULER.";
+    statusCommandInput.select();
+  }
+});
+
+async function processStockScan(code, mode, processingStatus = null) {
+  try {
+    const body = { code, mode };
+    if (processingStatus) body.processingStatus = processingStatus;
+    const result = await api("/api/scans", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    setScanFeedback("success", result.message);
+    document.querySelector("#scanner-status-text").textContent = result.message;
+    if (result.label) {
+      const processingStatusLabel = result.processingStatusLabel ||
+        (result.processingStatus === "COMPLET" ? "Complet" :
+         result.processingStatus === "INCOMPLET" ? "Incomplet" :
+         result.processingStatus === "EN_COURS" ? "En cours de traitement" : "—");
+      const statusClass = result.processingStatus === "COMPLET" ? "complet" :
+        result.processingStatus === "INCOMPLET" ? "incomplet" : "en-cours";
+      const statusDescription = escapeHtml(result.statusDescription || "");
+      document.querySelector("#scanner-result-details").innerHTML = `
+        <table class="scanner-result-table">
+          <tbody>
+            <tr><th>Projet</th><td>${escapeHtml(result.label.project)}</td></tr>
+            <tr><th>Référence</th><td>${escapeHtml(result.label.reference)}</td></tr>
+            <tr><th>Coiffe</th><td>${escapeHtml(result.label.coiffe)}</td></tr>
+            <tr><th>Quantité</th><td>${Number(result.quantity) || "—"}</td></tr>
+            <tr>
+              <th>Statut</th>
+              <td><span class="processing-status-badge ${statusClass}">${escapeHtml(processingStatusLabel)}</span></td>
+            </tr>
+            ${statusDescription ? `<tr><th>Description</th><td>${statusDescription}</td></tr>` : ""}
+            <tr class="scan-result-id"><th>ID unique</th><td>${escapeHtml(result.label.id)}</td></tr>
+          </tbody>
+        </table>
+        ${result.status || result.processingStatus ? `
+          <button type="button" class="scanner-status-change" data-change-status="${escapeHtml(result.label.id)}"
+                  data-current-status="${escapeHtml(result.processingStatus || "EN_COURS")}"
+                  data-description="${escapeHtml(result.statusDescription || "")}">
+            Modifier le statut
+          </button>` : ""}
+      `;
+    }
+    loadScanHistory();
+    return true;
+  } catch (error) {
+    setScanFeedback("error", error.message);
+    document.querySelector("#scanner-status-text").textContent = error.message;
+    loadScanHistory();
+    return false;
+  }
+}
+
+["#scanner-result-details", "#scan-history-list"].forEach((selector) => {
+  document.querySelector(selector).addEventListener("click", (event) => {
+    const button = event.target.closest("[data-change-status]");
+    if (!button) return;
+    openStatusChangeDialog(
+      button.dataset.changeStatus,
+      button.dataset.currentStatus,
+      button.dataset.description
+    );
+  });
+});
+
+async function loadScanHistory() {
+  const tbody = document.querySelector("#scan-history-list");
+  if (!tbody) return;
+  const search = document.querySelector("#scan-history-search").value.trim();
+  const requestId = ++scanHistoryRequestId;
+  scanHistoryRows = [];
+  tbody.innerHTML = '<tr><td colspan="10" class="scan-history-empty">Recherche en cours…</td></tr>';
+  document.querySelector("#scan-history-count").textContent = "…";
+  try {
+    const rows = await api(`/api/scans/history?limit=100&search=${encodeURIComponent(search)}`);
+    if (requestId !== scanHistoryRequestId ||
+        search !== document.querySelector("#scan-history-search").value.trim()) return;
+    scanHistoryRows = rows;
+    if (pendingHistoryEditCode && pendingHistoryEditCode === search.toUpperCase()) {
+      pendingHistoryEditCode = "";
+      const label = rows.find((row) => row.id_unique?.toUpperCase() === search.toUpperCase() &&
+        ["COMPLET", "INCOMPLET", "EN_COURS"].includes(row.etat_traitement));
+      if (label && !entryStatusDialog.open) {
+        openStatusChangeDialog(
+          label.id_unique, label.etat_traitement, label.description_statut || "",
+          document.querySelector("#scan-history-search")
+        );
+      } else if (!label) {
+        setScanFeedback("error", "Aucune étiquette modifiable pour cet ID. Scannez un autre ID ou ANNULER.");
+      }
+    }
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="10" class="scan-history-empty">${
+        search ? "Aucune transaction pour cet ID unique." : "Aucune transaction enregistrée."
+      }</td></tr>`;
+      document.querySelector("#scan-history-count").textContent = "0 transaction";
+      return;
+    }
+    renderScanHistory();
+  } catch (error) {
+    if (requestId !== scanHistoryRequestId ||
+        search !== document.querySelector("#scan-history-search").value.trim()) return;
+    tbody.innerHTML = `<tr><td colspan="10" class="scan-history-empty">${escapeHtml(error.message)}</td></tr>`;
+    document.querySelector("#scan-history-count").textContent = "Erreur";
+  }
+}
+
+document.querySelector("#download-status-template")?.addEventListener("click", async () => {
+  try {
+    const response = await fetch("/api/admin/labels/status-template.xlsx", {
+      headers: { "Authorization": `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || "Modèle Excel impossible");
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "modele-import-statuts.xlsx";
+    link.click();
+    URL.revokeObjectURL(url);
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+document.querySelector("#status-import-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(event.currentTarget);
+  try {
+    const result = await api("/api/admin/labels/status-import", {
+      method: "POST",
+      body: formData,
+    });
+    event.currentTarget.reset();
+    showToast(`${result.updated} statut(s) importé(s)${result.notFound?.length ? ` — ${result.notFound.length} ID inconnu(s)` : ""}`);
+    await loadScanHistory();
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+document.querySelector("#scan-history-refresh")?.addEventListener("click", loadScanHistory);
+
+let scanHistoryRows = [];
+let scanHistoryActionFilter = "ALL";
+let scanHistoryRequestId = 0;
+let scanHistorySearchTimer = null;
+let pendingHistoryEditCode = "";
+
+document.querySelector("#scan-history-search").addEventListener("input", (event) => {
+  window.clearTimeout(scanHistorySearchTimer);
+  const code = event.target.value.trim();
+  if (scanCommandCodes.has(code.toUpperCase())) {
+    pendingHistoryEditCode = "";
+    scanHistorySearchTimer = window.setTimeout(
+      () => handleScanCommand(code, event.target), 200
+    );
+    return;
+  }
+  pendingHistoryEditCode = /^TC-[0-9A-F]{12}$/i.test(code) ? code.toUpperCase() : "";
+  scanHistorySearchTimer = window.setTimeout(loadScanHistory, 250);
+});
+
+function renderScanHistory() {
+  const tbody = document.querySelector("#scan-history-list");
+  if (!tbody) return;
+
+  const actionConfig = {
+    ENTREE: ["Entrée", "entree"],
+    SORTIE: ["Sortie", "sortie"],
+    CHANGEMENT_STATUT: ["Changement statut", "statut"],
+    ERREUR_SCAN: ["Erreur scan", "erreur"],
+    AJUSTEMENT_STOCK: ["Ajustement", "ajustement"],
+  };
+  const filteredRows = scanHistoryActionFilter === "ALL"
+    ? scanHistoryRows
+    : scanHistoryRows.filter((row) => row.type_action === scanHistoryActionFilter);
+
+  document.querySelector("#scan-history-count").textContent =
+    `${filteredRows.length} transaction${filteredRows.length > 1 ? "s" : ""}`;
+
+  if (!filteredRows.length) {
+    tbody.innerHTML = '<tr><td colspan="10" class="scan-history-empty">Aucune transaction pour ce filtre.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = filteredRows.map((row) => {
+    const [actionLabel, actionClass] = actionConfig[row.type_action] || [row.type_action, "statut"];
+    let statusLabel = "—";
+    let statusClass = "en-cours";
+    if (row.etat_traitement === "COMPLET") {
+      statusLabel = "Complet";
+      statusClass = "complet";
+    } else if (row.etat_traitement === "INCOMPLET") {
+      statusLabel = "Incomplet";
+      statusClass = "incomplet";
+    } else if (row.etat_traitement === "EN_COURS") {
+      statusLabel = "En cours";
+      statusClass = "en-cours";
+    }
+    return `
+      <tr>
+        <td>${formatDateTime(row.date_heure)}</td>
+        <td><span class="scan-history-action ${actionClass}">${escapeHtml(actionLabel)}</span></td>
+        <td><strong>${escapeHtml(row.id_unique || "—")}</strong></td>
+        <td>${escapeHtml(row.projet || "—")}</td>
+        <td>${escapeHtml(row.reference || "—")}</td>
+        <td>${escapeHtml(row.coiffe || "—")}</td>
+        <td>${row.quantite == null ? "—" : escapeHtml(row.quantite)}</td>
+        <td>
+          <span class="processing-status-badge ${statusClass}">${escapeHtml(statusLabel)}</span>
+          ${row.id_unique && ["COMPLET", "INCOMPLET", "EN_COURS"].includes(row.etat_traitement) ? `
+            <button type="button" class="scan-history-edit"
+                    aria-label="Modifier le statut de ${escapeHtml(row.id_unique)}"
+                    data-change-status="${escapeHtml(row.id_unique)}"
+                    data-current-status="${escapeHtml(row.etat_traitement)}"
+                    data-description="${escapeHtml(row.description_statut || "")}">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              <span>Modifier</span>
+            </button>
+          ` : ""}
+        </td>
+        <td>${escapeHtml(row.description_statut || row.message || "—")}</td>
+        <td>${escapeHtml(row.operateur || "—")}</td>
+      </tr>
+    `;
+  }).join("");
+}
+
+document.querySelectorAll("[data-history-action]").forEach((button) => {
+  button.addEventListener("click", () => {
+    scanHistoryActionFilter = button.dataset.historyAction;
+    document.querySelectorAll("[data-history-action]").forEach((item) => {
+      item.classList.toggle("active", item === button);
+    });
+    renderScanHistory();
+  });
+});
+
+async function changeProcessingStatus(code, status, description) {
+  try {
+    const result = await api(`/api/labels/${encodeURIComponent(code)}/processing-status`, {
+      method: "PUT",
+      body: JSON.stringify({ status, description }),
+    });
+    setScanFeedback("success", `Statut modifié : ${result.processingStatusLabel}`);
+    document.querySelector("#scanner-status-text").textContent =
+      `Statut modifié : ${result.processingStatusLabel}`;
+    showToast(
+      description
+        ? `Statut modifié : ${result.processingStatusLabel} — ${description}`
+        : `Statut modifié : ${result.processingStatusLabel}`
+    );
+
+    const table = document.querySelector("#scanner-result-details .scanner-result-table");
+    const changeButton = document.querySelector("#scanner-result-details [data-change-status]");
+    if (table && changeButton?.dataset.changeStatus === code) {
+      const badge = table.querySelector(".processing-status-badge");
+      if (badge) {
+        badge.textContent = result.processingStatusLabel;
+        badge.className = `processing-status-badge ${
+          status === "COMPLET" ? "complet" :
+          status === "INCOMPLET" ? "incomplet" : "en-cours"
+        }`;
+      }
+
+      const descriptionRow = [...table.querySelectorAll("tr")]
+        .find((row) => row.firstElementChild?.textContent === "Description");
+      if (description) {
+        if (descriptionRow) {
+          descriptionRow.lastElementChild.textContent = description;
+        } else {
+          const row = table.insertRow(table.rows.length - 1);
+          row.innerHTML = `<th>Description</th><td>${escapeHtml(description)}</td>`;
+        }
+      } else if (descriptionRow) {
+        descriptionRow.remove();
+      }
+
+      if (changeButton) {
+        changeButton.dataset.currentStatus = status;
+        changeButton.dataset.description = description;
+      }
+    }
+    loadScanHistory();
+    return true;
+  } catch (error) {
+    setScanFeedback("error", error.message);
+    document.querySelector("#scanner-status-text").textContent = error.message;
+    showToast(error.message);
+    document.querySelector("#entry-status-feedback").textContent = error.message;
+    return false;
+  }
+}
+
+scanInput.addEventListener("input", () => {
+  scanInput.removeAttribute("aria-invalid");
+  window.clearTimeout(scanAutoTimer);
+  if (isAutomaticScanCode(scanInput.value.trim())) {
+    scanAutoTimer = window.setTimeout(() => scanForm.requestSubmit(), 200);
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (document.querySelector("#scan-section").hidden || appShell.hidden ||
+      document.querySelector("dialog[open]") || event.ctrlKey || event.altKey || event.metaKey ||
+      event.key.length !== 1 || event.target.closest("input, textarea, select, [contenteditable]")) return;
+  scanInput.focus();
+});
+
+scanInput.addEventListener("scan", () => {
+  scanForm.requestSubmit();
+});
+
+let cameraStream = null;
+let cameraFrameTimer = null;
+let zxingReader = null;
+let nativeCameraInput = null;
+const cameraDialog = document.querySelector("#camera-dialog");
+const cameraVideo = document.querySelector("#camera-video");
+
+async function openCameraScanner() {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    openNativeCameraCapture();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    openNativeCameraCapture();
+    return;
+  }
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } },
+      audio: false,
+    });
+    cameraVideo.srcObject = cameraStream;
+    cameraDialog.showModal();
+    if ("BarcodeDetector" in window) {
+      const detector = new BarcodeDetector({
+        formats: ["qr_code", "code_128", "code_39", "ean_13", "ean_8", "upc_a", "upc_e"],
+      });
+      await cameraVideo.play();
+      cameraFrameTimer = window.setInterval(async () => {
+        if (cameraVideo.readyState < 2) return;
+        try {
+          const codes = await detector.detect(cameraVideo);
+          if (codes.length) acceptCameraCode(codes[0].rawValue);
+        } catch (error) {
+          document.querySelector("#camera-message").textContent = "Lecture en cours…";
+        }
+      }, 300);
+    } else if (window.ZXing) {
+      zxingReader = new window.ZXing.BrowserMultiFormatReader();
+      await zxingReader.decodeFromVideoDevice(undefined, cameraVideo, (result, error) => {
+        if (result) acceptCameraCode(result.getText());
+      });
+    } else {
+      closeCameraScanner();
+      showToast("Lecteur QR indisponible. Rechargez la page avec une connexion Internet.");
+    }
+  } catch (error) {
+    openNativeCameraCapture();
+    showToast("L'autorisation caméra a échoué. Utilisez la caméra native de votre téléphone.");
+  }
+}
+
+function acceptCameraCode(rawValue) {
+  if (!rawValue) return;
+  scanInput.value = String(rawValue).trim();
+  closeCameraScanner();
+  showToast(`Code détecté : ${scanInput.value}`);
+  scanForm.requestSubmit();
+}
+
+function openNativeCameraCapture() {
+  if (nativeCameraInput) nativeCameraInput.remove();
+  nativeCameraInput = document.createElement("input");
+  nativeCameraInput.type = "file";
+  nativeCameraInput.accept = "image/*";
+  nativeCameraInput.setAttribute("capture", "environment");
+  nativeCameraInput.style.display = "none";
+  nativeCameraInput.addEventListener("change", async () => {
+    const file = nativeCameraInput.files?.[0];
+    if (!file) return;
+    document.querySelector("#camera-message").textContent = "Lecture de l'image…";
+    if (!window.ZXing) {
+      showToast("Lecteur QR indisponible. Rechargez la page ou utilisez la douchette.");
+      return;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    let reader = null;
+    try {
+      reader = new window.ZXing.BrowserMultiFormatReader();
+      const result = await reader.decodeFromImageUrl(objectUrl);
+      acceptCameraCode(result.getText());
+    } catch (error) {
+      showToast("Aucun QR ou code-barres reconnu dans la photo.");
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+      reader?.reset();
+      nativeCameraInput.remove();
+      nativeCameraInput = null;
+    }
+  });
+  document.body.appendChild(nativeCameraInput);
+  nativeCameraInput.click();
+}
+
+function closeCameraScanner() {
+  window.clearInterval(cameraFrameTimer);
+  cameraFrameTimer = null;
+  if (zxingReader) {
+    zxingReader.reset();
+    zxingReader = null;
+  }
+  cameraStream?.getTracks().forEach((track) => track.stop());
+  cameraStream = null;
+  cameraVideo.srcObject = null;
+  if (cameraDialog.open) cameraDialog.close();
+}
+
+document.querySelector("#open-camera-scan").addEventListener("click", openCameraScanner);
+document.querySelector("#manual-camera-button").addEventListener("click", openCameraScanner);
+document.querySelector("#camera-close").addEventListener("click", closeCameraScanner);
+cameraDialog.addEventListener("close", closeCameraScanner);
+
+const touchDevice = matchMedia("(pointer: coarse)").matches;
+document.querySelector("#scan-device-badge").textContent = touchDevice ? "MOBILE / CAMÉRA" : "DOUCHETTE / USB";
+
+const certificateLink = document.querySelector("#camera-certificate-link");
+if (certificateLink) {
+  const host = location.hostname === "localhost" ? "127.0.0.1" : location.hostname;
+  certificateLink.href = `http://${host}:8092/server-certificate.cer`;
+  certificateLink.target = "_blank";
+  certificateLink.rel = "noopener";
+}
+
+async function loadAdmin() {
+  await loadUsers();
+  selectAdminTab(document.querySelector(".admin-tab.active")?.dataset.adminTab || "users");
+}
+
+function selectAdminTab(tabName) {
+  document.querySelectorAll(".admin-tab").forEach((button) => {
+    const active = button.dataset.adminTab === tabName;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+  document.querySelectorAll(".admin-panel").forEach((panel) => {
+    panel.hidden = panel.id !== `admin-${tabName}-panel`;
+  });
+  if (tabName === "users") loadUsers();
+  if (tabName === "settings") {
+    updateFullscreenIdleButton();
+    loadReferentiel();
+  }
+  if (tabName === "printer") loadPrinterConfig();
+  if (tabName === "history") loadLogs();
+}
+
+let currentLogView = "connexions";
+
+document.querySelectorAll(".admin-tab").forEach((button) => {
+  button.addEventListener("click", () => selectAdminTab(button.dataset.adminTab));
+});
+
+function formatDateTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return escapeHtml(String(value));
+  return date.toLocaleString("fr-FR", {
+    day: "2-digit", month: "2-digit", year: "numeric",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+}
+
+async function loadLogs() {
+  const head = document.querySelector("#logs-head");
+  const body = document.querySelector("#logs-table");
+  const count = document.querySelector("#logs-count");
+  const search = document.querySelector("#logs-search")?.value.trim() || "";
+  try {
+    if (currentLogView === "connexions") {
+      const rows = await api(`/api/admin/logins?limit=500&search=${encodeURIComponent(search)}`);
+      head.innerHTML = "<tr><th>Date / heure</th><th>Matricule</th><th>Nom</th><th>Rôle</th><th>Adresse IP</th><th>Résultat</th></tr>";
+      body.innerHTML = rows.map((row) => `
+        <tr>
+          <td>${formatDateTime(row.date_heure)}</td>
+          <td><strong>${escapeHtml(row.matricule)}</strong></td>
+          <td>${escapeHtml(row.nom_complet || "—")}</td>
+          <td>${escapeHtml(row.role || "—")}</td>
+          <td>${escapeHtml(row.ip || "—")}</td>
+          <td><span class="status ${row.succes ? "normal" : "critique"}">${row.succes ? "RÉUSSIE" : "ÉCHOUÉE"}</span></td>
+        </tr>
+      `).join("") || '<tr><td colspan="6">Aucune connexion enregistrée.</td></tr>';
+      if (count) count.textContent = `${rows.length} connexion${rows.length > 1 ? "s" : ""}`;
+    } else {
+      const rows = await api(`/api/admin/audit?limit=500&search=${encodeURIComponent(search)}`);
+      head.innerHTML = "<tr><th>Date / heure</th><th>Opérateur</th><th>Action</th><th>ID unique</th><th>Projet</th><th>Référence</th><th>Coiffe</th><th>Quantité</th><th>Détail</th></tr>";
+      body.innerHTML = rows.map((row) => `
+        <tr>
+          <td>${formatDateTime(row.date_heure)}</td>
+          <td><strong>${escapeHtml(row.operateur || "—")}</strong></td>
+          <td>${escapeHtml(row.type_action)}</td>
+          <td>${escapeHtml(row.id_unique || "—")}</td>
+          <td>${escapeHtml(row.projet || "—")}</td>
+          <td>${escapeHtml(row.reference || "—")}</td>
+          <td>${escapeHtml(row.coiffe || "—")}</td>
+          <td>${row.quantite == null ? "—" : escapeHtml(row.quantite)}</td>
+          <td>${escapeHtml(row.message || "—")}</td>
+        </tr>
+      `).join("") || '<tr><td colspan="9">Aucune transaction enregistrée.</td></tr>';
+      if (count) count.textContent = `${rows.length} transaction${rows.length > 1 ? "s" : ""}`;
+    }
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+document.querySelectorAll(".logs-tab").forEach((button) => {
+  button.addEventListener("click", () => {
+    currentLogView = button.dataset.log;
+    document.querySelectorAll(".logs-tab").forEach((item) => item.classList.remove("active"));
+    button.classList.add("active");
+    loadLogs();
+  });
+});
+
+document.querySelector("#logs-refresh").addEventListener("click", loadLogs);
+
+let logsSearchTimer = null;
+document.querySelector("#logs-search")?.addEventListener("input", () => {
+  window.clearTimeout(logsSearchTimer);
+  logsSearchTimer = window.setTimeout(loadLogs, 250);
+});
+
+async function loadPrinterConfig() {
+  try {
+    const config = await api("/api/admin/printer");
+    const form = document.querySelector("#printer-config-form");
+    const model = config.model || "Kyocera 1060";
+    const format =
+      config.default_format === "A5_PORTRAIT" ? "A5_PORTRAIT"
+      : config.default_format === "A4" ? "A4"
+      : "A5_PAYSAGE";
+    const modelInput = form.querySelector(`[name="model"][value="${CSS.escape(model)}"]`);
+    const formatInput = form.querySelector(`[name="format"][value="${format}"]`);
+    if (modelInput) modelInput.checked = true;
+    if (formatInput) formatInput.checked = true;
+    form.elements.ipAddress.value = config.ip_address || "192.168.9.12";
+    form.elements.port.value = config.port || 9100;
+    if (form.elements.magasinierModel) form.elements.magasinierModel.value =
+      config.magasinier_model || "Kyocera 1060";
+    if (form.elements.magasinierIpAddress) form.elements.magasinierIpAddress.value =
+      config.magasinier_ip_address || "192.168.10.183";
+    if (form.elements.magasinierPort) form.elements.magasinierPort.value =
+      config.magasinier_port || 9100;
+    if (form.elements.operateurModel) form.elements.operateurModel.value =
+      config.operateur_model || "HP LaserJet Pro M404dn";
+    if (form.elements.operateurIpAddress) form.elements.operateurIpAddress.value =
+      config.operateur_ip_address || "192.168.10.182";
+    if (form.elements.operateurPort) form.elements.operateurPort.value =
+      config.operateur_port || 9100;
+    form.elements.labelWidthMm.value = config.label_width_mm || 210;
+    form.elements.labelHeightMm.value = config.label_height_mm || 148;
+    applyPrinterFormat(format);
+    kyoceraPrinterEnabled = Boolean(config.enabled && config.ip_address);
+    printerModelName = config.model || "Kyocera 1060";
+    printerFormatName = config.default_format || "A5_PAYSAGE";
+    updatePrinterConfigState(config);
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+function applyPrinterFormat(format) {
+  const form = document.querySelector("#printer-config-form");
+  const dimensions = {
+    A4: [210, 297],
+    A5_PORTRAIT: [148, 210],
+    A5_PAYSAGE: [210, 148],
+  };
+  const [width, height] = dimensions[format] || dimensions.A5_PAYSAGE;
+  form.elements.labelWidthMm.value = width;
+  form.elements.labelHeightMm.value = height;
+}
+
+document.querySelectorAll("#printer-config-form [name=format]")
+  .forEach((input) => input.addEventListener("change", (event) => {
+    if (event.target.checked) applyPrinterFormat(event.target.value);
+  }));
+
+function updatePrinterConfigState(config) {
+  const state = document.querySelector("#printer-config-state-top");
+  state.className = `printer-state ${config.enabled ? "ready" : ""}`;
+  state.textContent = config.enabled
+    ? `${config.model || "Imprimante"} — impression directe active`
+    : config.ip_address
+      ? "PDF A5 — pilote / file réseau à configurer"
+      : "PCL 5/PJL — adresse imprimante en attente";
+}
+
+document.querySelector("#printer-config-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(event.currentTarget);
+  try {
+    const config = await api("/api/admin/printer", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: formData.get("model"),
+        format: formData.get("format"),
+        ipAddress: formData.get("ipAddress"),
+        port: Number(formData.get("port")),
+        magasinierModel: formData.get("magasinierModel"),
+        magasinierIpAddress: formData.get("magasinierIpAddress"),
+        magasinierPort: Number(formData.get("magasinierPort")),
+        operateurModel: formData.get("operateurModel"),
+        operateurIpAddress: formData.get("operateurIpAddress"),
+        operateurPort: Number(formData.get("operateurPort")),
+        labelWidthMm: Number(formData.get("labelWidthMm")),
+        labelHeightMm: Number(formData.get("labelHeightMm")),
+        enabled: true,
+      }),
+    });
+    updatePrinterConfigState(config);
+    kyoceraPrinterEnabled = Boolean(config.enabled);
+    printerModelName = config.model || "Kyocera 1060";
+    printerFormatName = config.default_format || formData.get("format") || "A5_PAYSAGE";
+    showToast(config.enabled
+      ? `Impression directe ${printerModelName} activée`
+      : "Configuration imprimante enregistrée");
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+async function testRolePrinter(role) {
+  const form = document.querySelector("#printer-config-form");
+  const formData = new FormData(form);
+  const operator = role === "Operateur_Coupe";
+  const roleModel = operator
+    ? formData.get("operateurModel")
+    : formData.get("magasinierModel");
+  const roleIp = operator
+    ? formData.get("operateurIpAddress")
+    : formData.get("magasinierIpAddress");
+  const rolePort = operator
+    ? Number(formData.get("operateurPort"))
+    : Number(formData.get("magasinierPort"));
+  const status = document.querySelector(
+    operator ? "#printer-test-operateur-status" : "#printer-test-magasinier-status"
+  );
+  status.className = "printer-test-status";
+  status.textContent = "Test…";
+  try {
+    const result = await api("/api/admin/printer/test", {
+      method: "POST",
+      body: JSON.stringify({
+        role,
+        model: roleModel,
+        format: formData.get("format"),
+        ipAddress: roleIp,
+        port: rolePort,
+      }),
+    });
+    status.className = "printer-test-status success";
+    status.textContent = "Connectée";
+    showToast(result.message);
+    document.querySelector("#printer-test-role-dialog")?.close();
+  } catch (error) {
+    status.className = "printer-test-status error";
+    status.textContent = "Échec";
+    showToast(error.message);
+    document.querySelector("#printer-test-role-dialog")?.close();
+  }
+}
+
+document.querySelector("#printer-test-magasinier")?.addEventListener("click", () => testRolePrinter("Magasinier"));
+document.querySelector("#printer-test-operateur")?.addEventListener("click", () => testRolePrinter("Operateur_Coupe"));
+
+const printerTestDialog = document.querySelector("#printer-test-role-dialog");
+document.querySelector("#printer-test-open")?.addEventListener("click", () => {
+  if (printerTestDialog && !printerTestDialog.open) printerTestDialog.showModal();
+});
+document.querySelector("#printer-test-role-close")?.addEventListener("click", () => {
+  printerTestDialog?.close();
+});
+
+document.querySelector("#printer-print-test").addEventListener("click", async () => {
+  try {
+    const response = await fetch("/api/admin/printer/print-test", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (!response.ok) throw new Error((await response.json()).error || "Génération du test A5 impossible");
+    if ((response.headers.get("content-type") || "").includes("application/json")) {
+      const result = await response.json();
+      showToast(result.message || `Commande de test PCL 5 envoyée à ${printerModelName}`);
+      return;
+    }
+    await downloadLabelPdf(response, "test-kyocera-a5.pdf");
+    showToast("Test A5 téléchargé — aucune impression réseau envoyée");
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+async function loadReferentiel() {
+  try {
+    const rows = await api("/api/admin/referentiel");
+    const search = document.querySelector("#referentiel-search");
+    document.querySelector("#referentiel-select-all").checked = false;
+    document.querySelector("#referentiel-delete-selected").disabled = true;
+    document.querySelector("#referentiel-count").textContent =
+      `${rows.length} référence${rows.length > 1 ? "s" : ""}`;
+    document.querySelector("#referentiel-list").innerHTML = rows.map((row) => `
+      <tr>
+        <td class="selection-column"><input type="checkbox" data-referentiel-select="${row.id}" aria-label="Sélectionner ${escapeHtml(row.reference)}" /></td>
+        <td><span class="project-badge">${escapeHtml(row.projet)}</span></td>
+        <td>${escapeHtml(row.version)}</td>
+        <td><strong>${escapeHtml(row.coiffe)}</strong></td>
+        <td><strong class="reference-code">${escapeHtml(row.reference)}</strong></td>
+        <td>${escapeHtml(row.designation || "—")}</td>
+        <td class="number-column"><span class="metric-badge">${row.conditionnement_std}</span></td>
+        <td class="number-column"><span class="threshold-badge critical">${row.seuil_critique}</span></td>
+        <td class="number-column"><span class="threshold-badge warning">${row.seuil_alerte}</span></td>
+        <td class="referentiel-actions">
+          <button type="button" class="small" data-referentiel-edit="${row.id}">Modifier</button>
+          <button type="button" class="small danger" data-referentiel-delete="${row.id}">Supprimer</button>
+        </td>
+      </tr>
+    `).join("") || '<tr><td colspan="10">Aucune référence configurée.</td></tr>';
+    filterReferentielRows(search.value);
+  } catch (error) {
+    showToast(error.message);
+  }
+
+  function filterReferentielRows(searchValue = "") {
+    const query = searchValue.trim().toLocaleLowerCase("fr");
+    const rows = [...document.querySelectorAll("#referentiel-list tr")];
+    let visible = 0;
+    rows.forEach((row) => {
+      const matches = !query || row.textContent.toLocaleLowerCase("fr").includes(query);
+      row.hidden = !matches;
+      if (matches && row.querySelector("[data-referentiel-select]")) visible++;
+    });
+    const total = rows.filter((row) => row.querySelector("[data-referentiel-select]")).length;
+    document.querySelector("#referentiel-count").textContent =
+      query ? `${visible} / ${total} références` : `${total} référence${total > 1 ? "s" : ""}`;
+    updateReferentielSelection();
+  }
+
+  document.querySelector("#referentiel-search").addEventListener("input", (event) => {
+    filterReferentielRows(event.target.value);
+  });
+
+  function updateReferentielSelection() {
+    const boxes = [...document.querySelectorAll("[data-referentiel-select]")];
+    const selected = boxes.filter((box) => box.checked);
+    document.querySelector("#referentiel-delete-selected").disabled = selected.length === 0;
+    document.querySelector("#referentiel-select-all").checked =
+      boxes.length > 0 && selected.length === boxes.length;
+  }
+
+  document.querySelector("#referentiel-select-all").addEventListener("change", (event) => {
+    document.querySelectorAll("[data-referentiel-select]").forEach((box) => {
+      if (!box.closest("tr").hidden) box.checked = event.target.checked;
+    });
+    updateReferentielSelection();
+  });
+
+  document.querySelector("#referentiel-list").addEventListener("change", (event) => {
+    if (event.target.matches("[data-referentiel-select]")) updateReferentielSelection();
+  });
+
+  document.querySelector("#referentiel-delete-selected").addEventListener("click", async () => {
+    const ids = [...document.querySelectorAll("[data-referentiel-select]:checked")]
+      .map((box) => Number(box.dataset.referentielSelect));
+    if (!window.confirm(`Supprimer ${ids.length} référence(s) sélectionnée(s) ?`)) return;
+    try {
+      const result = await api("/api/admin/referentiel/delete", {
+        method: "POST",
+        body: JSON.stringify({ ids }),
+      });
+      showToast(`${result.deleted} référence(s) supprimée(s)`);
+      loadReferentiel();
+    } catch (error) {
+      showToast(error.message);
+    }
+  });
+
+  document.querySelector("#referentiel-list").addEventListener("click", async (event) => {
+    const editButton = event.target.closest("[data-referentiel-edit]");
+    const deleteButton = event.target.closest("[data-referentiel-delete]");
+    if (editButton) {
+      const rows = await api("/api/admin/referentiel");
+      const row = rows.find((item) => item.id === Number(editButton.dataset.referentielEdit));
+      if (!row) return;
+      const form = document.querySelector("#referentiel-edit-form");
+      ["id", "projet", "version", "coiffe", "reference", "designation", "conditionnement_std", "seuil_critique", "seuil_alerte"]
+        .forEach((name) => form.elements[name].value = row[name]);
+      document.querySelector("#referentiel-edit-dialog").showModal();
+    }
+    if (deleteButton) {
+      if (!window.confirm("Supprimer définitivement cette référence ?")) return;
+      try {
+        await api(`/api/admin/referentiel/${deleteButton.dataset.referentielDelete}`, { method: "DELETE" });
+        showToast("Référence supprimée");
+        loadReferentiel();
+      } catch (error) {
+        showToast(error.message);
+      }
+    }
+  });
+
+  document.querySelector("#referentiel-edit-close").addEventListener("click", () => {
+    document.querySelector("#referentiel-edit-dialog").close();
+  });
+
+  document.querySelector("#referentiel-edit-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    const id = formData.get("id");
+    const body = {};
+    ["projet", "version", "coiffe", "reference", "designation"].forEach((name) => body[name] = formData.get(name));
+    ["conditionnement_std", "seuil_critique", "seuil_alerte"]
+      .forEach((name) => body[name] = Number(formData.get(name)));
+    try {
+      await api(`/api/admin/referentiel/${id}`, { method: "PUT", body: JSON.stringify(body) });
+      document.querySelector("#referentiel-edit-dialog").close();
+      showToast("Référence modifiée");
+      loadReferentiel();
+    } catch (error) {
+      showToast(error.message);
+    }
+  });
+}
+
+const USER_ROLES = [
+  ["Operateur_Coupe", "Opérateur Coupe"],
+  ["Magasinier", "Magasinier"],
+  ["Administrateur", "Administrateur"],
+];
+
+async function loadUsers() {
+  try {
+    const users = await api("/api/admin/users");
+    document.querySelector("#users-count").textContent =
+      `${users.length} compte${users.length > 1 ? "s" : ""}`;
+    document.querySelector("#users-list").innerHTML = users.map((user) => `
+      <tr class="user-row" data-id="${user.id}" data-matricule="${escapeHtml(user.matricule)}">
+        <td><strong>${escapeHtml(user.nom_complet)}</strong></td>
+        <td class="user-matricule"><strong>${escapeHtml(user.matricule)}</strong></td>
+        <td>
+          <select data-action="role" aria-label="Rôle de ${escapeHtml(user.matricule)}">
+            ${USER_ROLES.map(([value, label]) =>
+              `<option value="${value}" ${user.role === value ? "selected" : ""}>${label}</option>`
+            ).join("")}
+          </select>
+        </td>
+        <td class="user-row-actions">
+          <button type="button" class="small" data-action="save">Enregistrer</button>
+          ${user.role === "Administrateur"
+            ? '<button type="button" class="small" data-action="password">Mot de passe</button>'
+            : '<button type="button" class="small" data-action="barcode">Code-barres</button>'}
+          <button type="button" class="small danger" data-action="delete">Supprimer</button>
+        </td>
+      </tr>
+    `).join("") || '<tr><td colspan="4">Aucun utilisateur créé.</td></tr>';
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+document.querySelector("#users-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-action]");
+  if (!button) return;
+  const row = button.closest(".user-row");
+  const userId = row.dataset.id;
+  const matricule = row.dataset.matricule;
+  const action = button.dataset.action;
+
+  try {
+    if (action === "save") {
+      const role = row.querySelector('select[data-action="role"]').value;
+      await api(`/api/admin/users/${userId}`, {
+        method: "PUT",
+        body: JSON.stringify({ role }),
+      });
+      showToast(`Rôle de ${matricule} mis à jour`);
+      await loadUsers();
+    } else if (action === "password") {
+      const password = window.prompt(`Nouveau mot de passe pour ${matricule} (6 caractères minimum) :`);
+      if (password === null) return;
+      await api(`/api/admin/users/${userId}/password`, {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      });
+      showToast(`Mot de passe de ${matricule} réinitialisé`);
+    } else if (action === "barcode") {
+      const response = await fetch(`/api/admin/users/${userId}/barcode.pdf`, {
+        headers: { "Authorization": `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.error || "Code-barres impossible");
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `code-barres-${matricule}.pdf`;
+      link.click();
+      URL.revokeObjectURL(url);
+      showToast(`Code-barres de ${matricule} généré`);
+    } else if (action === "delete") {
+      if (!window.confirm(`Supprimer définitivement le compte ${matricule} ?`)) return;
+      await api(`/api/admin/users/${userId}`, { method: "DELETE" });
+      showToast(`Compte ${matricule} supprimé`);
+      await loadUsers();
+    }
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+function updateUserPasswordField() {
+  const role = document.querySelector("#user-form select[name=role]")?.value;
+  const passwordField = document.querySelector("#admin-user-password-field");
+  const passwordInput = passwordField?.querySelector("input");
+  if (!passwordField || !passwordInput) return;
+  const admin = role === "Administrateur";
+  passwordField.hidden = !admin;
+  passwordInput.required = admin;
+  passwordInput.value = admin ? passwordInput.value : "";
+}
+
+document.querySelector("#user-form select[name=role]")
+  ?.addEventListener("change", updateUserPasswordField);
+updateUserPasswordField();
+
+document.querySelector("#user-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(event.currentTarget);
+  try {
+    await api("/api/admin/users", {
+      method: "POST",
+      body: JSON.stringify({
+        nom: formData.get("nom"),
+        matricule: formData.get("matricule"),
+        role: formData.get("role"),
+        password: formData.get("password"),
+      }),
+    });
+    event.currentTarget.reset();
+    updateUserPasswordField();
+    showToast("Utilisateur créé");
+    await loadUsers();
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+document.querySelector("#import-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(event.currentTarget);
+  try {
+    const result = await api("/api/admin/referentiel/import", {
+      method: "POST",
+      body: formData,
+    });
+    event.currentTarget.reset();
+    showToast(`${result.imported} ligne(s) importée(s) — ${result.labelsGenerated || 0} étiquette(s) générée(s)`);
+    await loadReferentiel();
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+document.querySelector("#export-referentiel").addEventListener("click", async (event) => {
+  event.preventDefault();
+  try {
+    const response = await fetch("/api/admin/referentiel/export", {
+      headers: { "Authorization": `Bearer ${token}` },
+    });
+    if (!response.ok) throw new Error("Export impossible");
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "referentiel-decoupe.xlsx";
+    link.click();
+    URL.revokeObjectURL(url);
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+document.querySelector("#adjustment-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(event.currentTarget);
+  try {
+    await api("/api/admin/stock-adjustments", {
+      method: "POST",
+      body: JSON.stringify({
+        code: formData.get("code"),
+        status: formData.get("status"),
+        reason: formData.get("reason"),
+      }),
+    });
+    event.currentTarget.reset();
+    showToast("Ajustement enregistré");
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+let ecopackActiveSession = null;
+let ecopackAutoScanTimer = null;
+
+function setEcopackFeedback(type, message) {
+  const feedback = document.querySelector("#ecopack-scan-feedback");
+  feedback.className = `ecopack-feedback ${type}`;
+  feedback.textContent = message;
+}
+
+async function loadEcopackHistory() {
+  const tbody = document.querySelector("#ecopack-history-list");
+  if (!tbody) return;
+  tbody.innerHTML = '<tr><td colspan="8" class="ecopack-empty">Chargement…</td></tr>';
+  try {
+    const sessions = await api("/api/ecopacks/sessions?limit=100");
+    if (!sessions.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="ecopack-empty">Aucun lot écopack créé.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = sessions.map((session) => {
+      const statusClass = session.statut === "OUVERT" ? "ouvert" : "cloture";
+      const statusLabel = session.statut === "OUVERT" ? "Ouvert" : "Clôturé";
+      return `
+        <tr>
+          <td><strong>${escapeHtml(session.reference)}</strong></td>
+          <td>${escapeHtml(String(session.destination).replaceAll("_", " "))}</td>
+          <td><span class="ecopack-status ${statusClass}">${statusLabel}</span></td>
+          <td>${Number(session.articles) || 0}</td>
+          <td>${Number(session.anomalies) || 0}</td>
+          <td>${formatDateTime(session.date_creation)}</td>
+          <td>${escapeHtml(session.operateur_creation || "—")}</td>
+          <td>
+            ${session.statut === "OUVERT"
+              ? `<button type="button" class="ecopack-open-button" data-open-ecopack="${session.id}">Continuer</button>`
+              : `<button type="button" class="secondary" data-open-ecopack="${session.id}">Consulter</button>`}
+          </td>
+        </tr>`;
+    }).join("");
+  } catch (error) {
+    tbody.innerHTML = `<tr><td colspan="8" class="ecopack-empty">${escapeHtml(error.message)}</td></tr>`;
+  }
+}
+
+function renderEcopackItems(items) {
+  const tbody = document.querySelector("#ecopack-items-list");
+  if (!tbody) return;
+  if (!items.length) {
+    tbody.innerHTML = '<tr><td colspan="10" class="ecopack-empty">Aucun article scanné.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = items.map((item) => {
+    const known = item.resolution === "CONNU";
+    const resolutionClass = known ? "connu" : "anomalie";
+    const statusClass = item.statut === "TRIE" ? "trie" : item.statut === "ANOMALIE" ? "anomalie" : "attente";
+    return `
+      <tr>
+        <td>${formatDateTime(item.date_scan)}</td>
+        <td><strong>${escapeHtml(item.code_barres)}</strong></td>
+        <td>${escapeHtml(item.projet || "—")}</td>
+        <td>${escapeHtml(item.reference || "—")}</td>
+        <td>${escapeHtml(item.coiffe || "—")}</td>
+        <td>${Number(item.quantite) || 1}</td>
+        <td><span class="ecopack-result ${resolutionClass}">${known ? "Reconnu" : "Anomalie"}</span></td>
+        <td>
+          <select data-ecopack-item-destination="${item.id}">
+            ${["A_TRIER", "MAGASIN", "COUTURE", "REPRISE", "QUARANTAINE", "REBUT"].map((destination) =>
+              `<option value="${destination}" ${item.destination === destination ? "selected" : ""}>${destination.replaceAll("_", " ")}</option>`
+            ).join("")}
+          </select>
+        </td>
+        <td><span class="ecopack-status ${statusClass}">${String(item.statut).replaceAll("_", " ")}</span></td>
+        <td>
+          <button type="button" class="ecopack-tri-button" data-ecopack-item-id="${item.id}"
+                  data-ecopack-status="${item.statut === "TRIE" ? "ANOMALIE" : "TRIE"}">
+            ${item.statut === "TRIE" ? "Marquer anomalie" : "Marquer trié"}
+          </button>
+        </td>
+      </tr>`;
+  }).join("");
+}
+
+async function loadEcopackSession(sessionId) {
+  try {
+    const result = await api(`/api/ecopacks/sessions/${sessionId}`);
+    ecopackActiveSession = result.session.statut === "OUVERT" ? result.session : null;
+    document.querySelector("#ecopack-session-status").textContent =
+      result.session.statut === "OUVERT" ? "LOT OUVERT" : "LOT CLÔTURÉ";
+    document.querySelector("#ecopack-session-status").className =
+      `users-count ${result.session.statut === "OUVERT" ? "ready" : ""}`;
+    document.querySelector("#ecopack-session-reference").textContent =
+      `${result.session.reference} · ${String(result.session.destination).replaceAll("_", " ")}`;
+    document.querySelector("#ecopack-count-articles").textContent = result.summary.articles;
+    document.querySelector("#ecopack-count-known").textContent = result.summary.connus;
+    document.querySelector("#ecopack-count-anomalies").textContent = result.summary.anomalies;
+    document.querySelector("#ecopack-count-tried").textContent = result.summary.tries;
+    document.querySelector("#ecopack-scan-form").hidden = result.session.statut !== "OUVERT";
+    document.querySelector("#ecopack-close-session").hidden = result.session.statut !== "OUVERT";
+    document.querySelector("#ecopack-create-form").hidden = result.session.statut === "OUVERT";
+    renderEcopackItems(result.items);
+    if (result.session.statut === "OUVERT") {
+      setEcopackFeedback("neutral", `Lot ouvert : scannez les articles de ${result.session.reference}.`);
+      document.querySelector("#ecopack-scan-input").focus();
+    } else {
+      setEcopackFeedback("success", "Lot clôturé. Consultez les articles scannés.");
+    }
+  } catch (error) {
+    setEcopackFeedback("error", error.message);
+  }
+}
+
+document.querySelector("#ecopack-create-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(event.currentTarget);
+  try {
+    const session = await api("/api/ecopacks/sessions", {
+      method: "POST",
+      body: JSON.stringify({
+        reference: formData.get("reference"),
+        destination: formData.get("destination"),
+      }),
+    });
+    event.currentTarget.reset();
+    ecopackActiveSession = session;
+    await loadEcopackSession(session.id);
+    await loadEcopackHistory();
+  } catch (error) {
+    setEcopackFeedback("error", error.message);
+  }
+});
+
+async function submitEcopackScan() {
+  if (!ecopackActiveSession) {
+    setEcopackFeedback("error", "Créez ou ouvrez un lot écopack avant le scan.");
+    return;
+  }
+  const input = document.querySelector("#ecopack-scan-input");
+  const code = input.value.trim();
+  if (!code) return;
+  window.clearTimeout(ecopackAutoScanTimer);
+  try {
+    const result = await api(`/api/ecopacks/sessions/${ecopackActiveSession.id}/scan`, {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    });
+    input.value = "";
+    const known = result.item.resolution === "CONNU";
+    setEcopackFeedback(
+      known ? "success" : "error",
+      known
+        ? `${result.message} · ${result.item.reference || "Référence"}`
+        : result.message
+    );
+    await loadEcopackSession(ecopackActiveSession.id);
+  } catch (error) {
+    setEcopackFeedback("error", error.message);
+  } finally {
+    input.focus();
+  }
+}
+
+document.querySelector("#ecopack-scan-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await submitEcopackScan();
+});
+
+document.querySelector("#ecopack-scan-input").addEventListener("input", (event) => {
+  window.clearTimeout(ecopackAutoScanTimer);
+  const code = event.target.value.trim();
+  if (code.length >= 6) {
+    ecopackAutoScanTimer = window.setTimeout(submitEcopackScan, 300);
+  }
+});
+
+document.querySelector("#ecopack-close-session").addEventListener("click", async () => {
+  if (!ecopackActiveSession) return;
+  if (!window.confirm("Clôturer ce lot écopack ?")) return;
+  try {
+    const result = await api(`/api/ecopacks/sessions/${ecopackActiveSession.id}/close`, {
+      method: "POST",
+    });
+    showToast(result.message);
+    await loadEcopackSession(ecopackActiveSession.id);
+    await loadEcopackHistory();
+  } catch (error) {
+    setEcopackFeedback("error", error.message);
+  }
+});
+
+document.querySelector("#ecopack-items-refresh").addEventListener("click", () => {
+  if (ecopackActiveSession) loadEcopackSession(ecopackActiveSession.id);
+});
+
+document.querySelector("#ecopack-history-refresh").addEventListener("click", loadEcopackHistory);
+
+document.querySelector("#ecopack-history-list").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-open-ecopack]");
+  if (button) loadEcopackSession(Number(button.dataset.openEcopack));
+});
+
+document.querySelector("#ecopack-items-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-ecopack-item-id]");
+  if (!button) return;
+  const itemId = Number(button.dataset.ecopackItemId);
+  const status = button.dataset.ecopackStatus;
+  const destinationSelect = document.querySelector(`[data-ecopack-item-destination="${itemId}"]`);
+  try {
+    await api(`/api/ecopacks/items/${itemId}`, {
+      method: "POST",
+      body: JSON.stringify({
+        status,
+        destination: destinationSelect?.value || "A_TRIER",
+        note: "",
+      }),
+    });
+    if (ecopackActiveSession) await loadEcopackSession(ecopackActiveSession.id);
+  } catch (error) {
+    setEcopackFeedback("error", error.message);
+  }
+});
+
+window.addEventListener("popstate", () => {
+  if (!token) return;
+  const section = window.location.pathname === "/inventaire-ecopacks"
+    ? "ecopacks"
+    : window.location.pathname === "/stock-douchette"
+      ? "scan"
+      : window.location.pathname === "/impression"
+        ? "print"
+        : window.location.pathname === "/detail"
+          ? "detail"
+          : window.location.pathname === "/administration"
+            ? "admin"
+            : "dashboard";
+  setSection(section);
+});
+
+if (token) {
+  appShell.hidden = false;
+  loginScreen.hidden = true;
+  initializeApp();
+} else {
+  barcodeLoginForm.hidden = false;
+  loginForm.hidden = true;
+  window.setTimeout(() => barcodeLoginForm.elements.barcode?.focus(), 0);
+}

@@ -1,0 +1,43 @@
+services:
+  api:
+    build: ./api
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: nouvelle_application
+      DB_USER: nouvelle_application
+      DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD}
+      APP_SESSION_SECRET: ${APP_SESSION_SECRET:-change-this-long-random-session-secret}
+      APP_INITIAL_ADMIN_PASSWORD: ${APP_INITIAL_ADMIN_PASSWORD:-admin123}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build: ./web
+    ports:
+      - "${APP_BIND_IP:-0.0.0.0}:${APP_WEB_PORT:-8091}:80"
+      - "${APP_BIND_IP:-0.0.0.0}:8443:443"
+      - "${APP_BIND_IP:-0.0.0.0}:8092:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: nouvelle_application
+      POSTGRES_USER: nouvelle_application
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD}
+    volumes:
+      - nouvelle-application-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nouvelle_application -d nouvelle_application"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  nouvelle-application-data:
