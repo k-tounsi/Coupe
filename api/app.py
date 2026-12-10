@@ -1,6 +1,7 @@
 import io
 import ipaddress
 import os
+import re
 import secrets
 import hmac
 import hashlib
@@ -205,6 +206,12 @@ def init_db():
                 """
                 ALTER TABLE etiquettes_unites
                 ADD COLUMN IF NOT EXISTS description_statut TEXT NOT NULL DEFAULT ''
+                """
+            )
+            cur.execute(
+                """
+                ALTER TABLE etiquettes_unites
+                ADD COLUMN IF NOT EXISTS numero_chariot BIGINT
                 """
             )
             cur.execute(
@@ -680,18 +687,47 @@ def references(user):
             return jsonify(cur.fetchall())
 
 
+@app.get("/api/referentiel/scan")
+@require_auth
+def scan_reference(user):
+    reference = clean_text(request.args.get("reference"))
+    if not reference:
+        return jsonify({"error": "Saisissez une référence."}), 400
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, reference, projet, version, coiffe
+                FROM articles_referentiel
+                WHERE LOWER(reference) = LOWER(%s)
+                ORDER BY projet, version, coiffe, id
+                """,
+                (reference,),
+            )
+            return jsonify(cur.fetchall())
+
+
+def parse_print_quantity(value):
+    if type(value) is int:
+        quantity = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
+        quantity = int(value)
+    else:
+        raise ValueError("La quantité totale doit être un entier de 1 à 500.")
+    if not 1 <= quantity <= 500:
+        raise ValueError("La quantité totale doit être un entier de 1 à 500.")
+    return quantity
+
+
 @app.post("/api/labels/preview")
 @require_auth
 def labels_preview(user):
     data = request.get_json(silent=True) or {}
     article_id = data.get("articleId")
-    quantity = data.get("quantity")
     try:
-        quantity = int(quantity)
-    except (TypeError, ValueError):
-        return jsonify({"error": "Quantité invalide"}), 400
-    if quantity < 1:
-        return jsonify({"error": "Quantité invalide"}), 400
+        quantity = parse_print_quantity(data.get("quantity"))
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -731,7 +767,9 @@ def labels_preview(user):
 def labels_print(user):
     data = request.get_json(silent=True) or {}
     article_id = data.get("articleId")
-    quantity = data.get("quantity")
+    chariot = data.get("chariot")
+    if chariot is not None and not re.fullmatch(r"[0-9]{1,18}", str(chariot)):
+        return jsonify({"error": "Le numéro de chariot doit être un entier."}), 400
     label_format = normalize_page_format(data.get("format"))
     confirmed = bool(data.get("confirmed"))
     direct = bool(data.get("direct"))
@@ -741,11 +779,9 @@ def labels_print(user):
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
     try:
-        quantity = int(quantity)
-    except (TypeError, ValueError):
-        return jsonify({"error": "Quantité invalide"}), 400
-    if quantity < 1:
-        return jsonify({"error": "Quantité invalide"}), 400
+        quantity = parse_print_quantity(data.get("quantity"))
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
     try:
         with get_connection() as conn:
             with conn.cursor() as cur:
@@ -785,11 +821,11 @@ def labels_print(user):
                         """
                         INSERT INTO etiquettes_unites
                             (id_unique, article_id, quantite, format_impression,
-                             statut, operateur_impression)
-                        VALUES (%s, %s, %s, %s, 'IMPRIMEE', %s)
+                             statut, operateur_impression, numero_chariot)
+                        VALUES (%s, %s, %s, %s, 'IMPRIMEE', %s, %s)
                         RETURNING id, id_unique
                         """,
-                        (unique_id, article["id"], label_quantity, label_format, user["nom_complet"]),
+                        (unique_id, article["id"], label_quantity, label_format, user["nom_complet"], chariot),
                     )
                     row = cur.fetchone()
                     cur.execute(
@@ -1347,7 +1383,7 @@ def list_labels(user):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT e.id_unique, e.quantite, e.format_impression, e.statut,
+                SELECT e.id_unique, e.quantite, e.format_impression, e.statut, e.numero_chariot::text,
                        e.date_impression, e.operateur_impression,
                        a.projet, a.version, a.coiffe, a.reference,
                        a.conditionnement_std,

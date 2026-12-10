@@ -99,7 +99,7 @@ function setSection(section) {
     stopDashboardRefresh();
   }
   if (section === "detail") loadDashboard(selectedDashboardLine);
-  if (section === "print") loadPrintCascade();
+  if (section === "print") loadPrintSection();
   if (section === "admin") loadAdmin();
   if (section === "scan") {
     document.querySelector("#scan-input").focus();
@@ -777,9 +777,8 @@ document.querySelector("#detail-page-controls").addEventListener("click", (event
   renderDetailTable(filteredDashboardRows());
 });
 
-async function loadPrintCascade() {
-  await loadSelect("/api/referentiel/projects", "project");
-  await loadVersions();
+async function loadPrintSection() {
+  printForm.elements.reference.focus();
   await loadPrinterStatus();
   loadPrintedLabels();
 }
@@ -795,76 +794,110 @@ async function loadPrinterStatus() {
   }
 }
 
-async function loadSelect(path, name) {
-  const values = await api(path);
-  const select = document.querySelector(`[name="${name}"]`);
-  select.innerHTML = `<option value="">Sélectionner</option>` +
-    values.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
-}
-
-async function loadVersions() {
-  const printForm = document.querySelector("#print-form");
-  const project = printForm.elements.project.value;
-  const versions = project
-    ? await api(`/api/referentiel/versions?project=${encodeURIComponent(project)}`)
-    : [];
-  printForm.elements.version.innerHTML = `<option value="">Sélectionner</option>` +
-    versions.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
-  printForm.elements.coiffe.innerHTML = '<option value="">Sélectionner</option>';
-  printForm.elements.reference.innerHTML = '<option value="">Sélectionner</option>';
-}
-
-async function loadCoiffes() {
-  const printForm = document.querySelector("#print-form");
-  const project = printForm.elements.project.value;
-  const version = printForm.elements.version.value;
-  const values = project && version
-    ? await api(`/api/referentiel/coiffes?project=${encodeURIComponent(project)}&version=${encodeURIComponent(version)}`)
-    : [];
-  printForm.elements.coiffe.innerHTML = `<option value="">Sélectionner</option>` +
-    values.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
-  printForm.elements.reference.innerHTML = '<option value="">Sélectionner</option>';
-}
-
-async function loadReferences() {
-  const printForm = document.querySelector("#print-form");
-  const project = printForm.elements.project.value;
-  const version = printForm.elements.version.value;
-  const coiffe = printForm.elements.coiffe.value;
-  const values = project && version && coiffe
-    ? await api(`/api/referentiel/references?project=${encodeURIComponent(project)}&version=${encodeURIComponent(version)}&coiffe=${encodeURIComponent(coiffe)}`)
-    : [];
-  printForm.elements.reference.innerHTML = `<option value="">Sélectionner</option>` +
-    values.map((value) => `<option value="${value.id}">${escapeHtml(value.reference)} — Cstd ${value.conditionnement_std}</option>`).join("");
-}
-
 const printForm = document.querySelector("#print-form");
-printForm.elements.project.addEventListener("change", loadVersions);
-printForm.elements.version.addEventListener("change", loadCoiffes);
-printForm.elements.coiffe.addEventListener("change", loadReferences);
+const referenceInput = printForm.elements.reference;
+const chariotInput = printForm.elements.chariot;
+const quantityInput = printForm.elements.quantity;
+const articleChoice = printForm.elements.articleChoice;
+const choiceField = document.querySelector("#reference-choice");
+const referenceFeedback = document.querySelector("#reference-feedback");
+const printStatus = document.querySelector("#print-status");
+let referenceRequest = 0;
+let previewRequest = 0;
+let matchedArticles = [];
+let selectedArticle = null;
+let lastChariot = "";
 
-printForm.elements.project.addEventListener("change", updatePrintIdentity);
-printForm.elements.version.addEventListener("change", updatePrintIdentity);
-printForm.elements.coiffe.addEventListener("change", updatePrintIdentity);
-printForm.elements.reference.addEventListener("change", () => {
-  updatePrintIdentity();
-  if (printForm.elements.reference.value && printForm.elements.quantity.value) previewLabels();
+function setReferenceFeedback(message = "") {
+  referenceFeedback.textContent = message;
+  referenceFeedback.hidden = !message;
+}
+
+function selectPrintArticle(article) {
+  selectedArticle = article;
+  for (const [field, property] of [["project", "projet"], ["version", "version"], ["coiffe", "coiffe"]]) {
+    printForm.elements[field].value = article?.[property] ?? "";
+  }
+  previewLabels();
+}
+
+function clearReferenceSelection() {
+  referenceRequest++;
+  matchedArticles = [];
+  articleChoice.replaceChildren();
+  choiceField.hidden = true;
+  setReferenceFeedback();
+  selectPrintArticle(null);
+}
+
+async function lookupPrintReference() {
+  const reference = referenceInput.value.trim();
+  clearReferenceSelection();
+  if (!reference) {
+    referenceInput.focus();
+    return;
+  }
+  const request = referenceRequest;
+  try {
+    const articles = await api(`/api/referentiel/scan?reference=${encodeURIComponent(reference)}`);
+    if (request !== referenceRequest) return;
+    if (!articles.length) {
+      referenceInput.value = "";
+      setReferenceFeedback("Référence introuvable dans la base.");
+      referenceInput.focus();
+      return;
+    }
+    if (articles.length === 1) {
+      selectPrintArticle(articles[0]);
+      chariotInput.focus();
+      return;
+    }
+    matchedArticles = articles;
+    articleChoice.add(new Option("Sélectionner le projet, la version et la coiffe", ""));
+    for (const article of articles) {
+      articleChoice.add(new Option(`${article.projet} / ${article.version} / ${article.coiffe}`, article.id));
+    }
+    choiceField.hidden = false;
+    articleChoice.focus();
+  } catch (error) {
+    if (request !== referenceRequest) return;
+    setReferenceFeedback(error.message);
+    referenceInput.focus();
+    referenceInput.select();
+  }
+}
+
+referenceInput.addEventListener("input", clearReferenceSelection);
+referenceInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && (event.key !== "Tab" || event.shiftKey || selectedArticle || !referenceInput.value.trim())) return;
+  event.preventDefault();
+  lookupPrintReference();
 });
-printForm.elements.quantity.addEventListener("input", () => {
-  if (printForm.elements.reference.value && printForm.elements.quantity.value) previewLabels();
+articleChoice.addEventListener("change", () => {
+  const article = matchedArticles.find((item) => String(item.id) === articleChoice.value) ?? null;
+  selectPrintArticle(article);
+  if (article) chariotInput.focus();
+});
+chariotInput.addEventListener("input", () => {
+  if (/^[0-9]*$/.test(chariotInput.value)) lastChariot = chariotInput.value;
+  else chariotInput.value = lastChariot;
+});
+quantityInput.addEventListener("input", () => {
+  quantityInput.setCustomValidity(quantityInput.validity.rangeOverflow ? "La quantité totale ne peut pas dépasser 500." : "");
+  previewLabels();
 });
 
 document.querySelector("#print-reset").addEventListener("click", () => {
   printForm.reset();
-  loadPrintCascade();
-  updatePrintIdentity();
+  lastChariot = "";
+  quantityInput.setCustomValidity("");
+  clearReferenceSelection();
+  referenceInput.focus();
 });
 
-function updatePrintIdentity() {
-  document.querySelector("#print-status").classList.toggle(
-    "ready",
-    Boolean(printForm.elements.reference.value && printForm.elements.quantity.value)
-  );
+function showPrintStatus(title, message, ready = false) {
+  printStatus.classList.toggle("ready", ready);
+  printStatus.innerHTML = `<span>${ready ? "✓" : "…"}</span><div><strong>${escapeHtml(title)}</strong><small>${escapeHtml(message)}</small></div>`;
 }
 
 function setPrintConfirmMode(mode) {
@@ -901,11 +934,12 @@ async function loadPrintedLabels() {
         <td>${escapeHtml(row.reference)}</td>
         <td>${row.quantite}</td>
         <td>${row.label_width_mm && row.label_height_mm ? `${row.label_width_mm} × ${row.label_height_mm} mm` : "Ancien format"}</td>
+        <td>${escapeHtml(row.numero_chariot ?? "—")}</td>
         <td>${escapeHtml(row.operateur_impression || "—")}</td>
         <td><span class="status ${row.statut === "SORTIE" ? "alerte" : "normal"}">${escapeHtml(row.statut)}</span></td>
         <td><button class="small" type="button" data-reprint="${escapeHtml(row.id_unique)}">Réimprimer</button></td>
       </tr>
-    `).join("") || '<tr><td colspan="11">Aucune étiquette imprimée.</td></tr>';
+    `).join("") || '<tr><td colspan="12">Aucune étiquette imprimée.</td></tr>';
   } catch (error) {
     showToast(error.message);
   }
@@ -958,37 +992,37 @@ document.querySelector("#printed-labels-list").addEventListener("click", async (
 });
 
 async function previewLabels() {
-  const formData = new FormData(printForm);
-  const articleId = formData.get("reference");
-  const quantity = formData.get("quantity");
-  if (!articleId || !quantity) {
-    showToast("Sélectionnez une référence et une quantité");
+  const request = ++previewRequest;
+  if (!selectedArticle || !quantityInput.checkValidity()) {
+    showPrintStatus("En attente", selectedArticle ? "Saisissez une quantité entière de 1 à 500." : "Scannez une référence pour commencer.");
     return;
   }
+  showPrintStatus("Calcul des étiquettes", "Vérification du conditionnement…");
   try {
     const result = await api("/api/labels/preview", {
       method: "POST",
-      body: JSON.stringify({ articleId: Number(articleId), quantity: Number(quantity) }),
+      body: JSON.stringify({ articleId: selectedArticle.id, quantity: quantityInput.valueAsNumber }),
     });
+    if (request !== previewRequest) return;
     let message = `${result.complete} étiquette(s) complète(s) de ${result.cstd}`;
     if (result.remainder) message += ` + 1 étiquette reliquat de ${result.remainder}`;
-    document.querySelector("#print-status").innerHTML =
-      `<span>✓</span><div><strong>Prêt pour l'impression</strong><small>${escapeHtml(message)}</small></div>`;
-    updatePrintIdentity();
+    showPrintStatus("Étiquettes calculées", message, true);
   } catch (error) {
-    showToast(error.message);
+    if (request === previewRequest) showPrintStatus("Calcul impossible", error.message);
   }
 }
 
 printForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const formData = new FormData(printForm);
-  const articleId = formData.get("reference");
-  const quantity = Number(formData.get("quantity"));
-  if (!articleId || !quantity) {
-    showToast("Sélectionnez une référence et une quantité");
+  if (!selectedArticle) {
+    if (choiceField.hidden) await lookupPrintReference();
+    else articleChoice.focus();
     return;
   }
+  const articleId = selectedArticle.id;
+  const quantity = quantityInput.valueAsNumber;
+  const chariot = chariotInput.value;
+  const request = referenceRequest;
 
   let preview;
   try {
@@ -1002,12 +1036,13 @@ printForm.addEventListener("submit", async (event) => {
   }
 
   const printer = await loadPrinterConfigForConfirmation();
-  if (!printer) return;
+  if (!printer || request !== referenceRequest || articleId !== selectedArticle?.id || quantity !== quantityInput.valueAsNumber || chariot !== chariotInput.value) return;
   setPrintConfirmMode("print");
   const dialog = document.querySelector("#print-confirm-dialog");
   document.querySelector("#print-confirm-details").innerHTML = `
     <div><span>Nombre d'étiquettes</span><strong>${preview.labels.length}</strong></div>
     <div><span>Quantité totale</span><strong>${quantity} pièces</strong></div>
+    <div><span>N° de chariot</span><strong>${escapeHtml(chariot)}</strong></div>
     <div><span>Conditionnement</span><strong>${preview.cstd} pièces / étiquette</strong></div>
     <div><span>Référence</span><strong>${escapeHtml(preview.article.reference)}</strong></div>
     <div><span>Dimensions</span><strong>${printer.label_width_mm} × ${printer.label_height_mm} mm</strong></div>
@@ -1034,6 +1069,7 @@ printForm.addEventListener("submit", async (event) => {
       body: JSON.stringify({
         articleId: Number(articleId),
         quantity,
+        chariot,
         format: printerFormatName,
         confirmed,
         direct: kyoceraPrinterEnabled,

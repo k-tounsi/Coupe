@@ -818,6 +818,9 @@ th { color: #64748b; font-size: 12px; text-transform: uppercase; }
 .print-fields { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 13px; }
 .print-fields label > span { color: #334155; font-size: 11px; }
 .print-fields select, .print-fields input { min-height: 47px; border-width: 1px; background: #fff; }
+.reference-feedback, #reference-choice { grid-column: 1 / -1; }
+.reference-feedback { margin: 0; color: #991b1b; }
+#reference-choice[hidden] { display: none; }
 .print-status { display: flex; align-items: center; gap: 10px; border: 1px solid #bbf7d0; border-radius: 9px; background: #f0fdf4; margin-top: 16px; padding: 11px; color: #166534; }
 .print-status > span { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: #16a34a; color: #fff; font-weight: 900; }
 .print-status div { display: grid; gap: 2px; }

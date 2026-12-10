@@ -232,15 +232,18 @@
               <header class="step-heading"><span>1</span><h2>Choix des critères</h2></header>
               <form id="print-form">
                 <div class="print-fields">
-                  <label><span>▦ Projet</span><select name="project" required></select></label>
-                  <label><span>◆ Version</span><select name="version" required></select></label>
-                  <label><span>⚙ Coiffe</span><select name="coiffe" required></select></label>
-                  <label><span>✓ Référence</span><select name="reference" required></select></label>
-                  <label><span># Quantité totale</span><input name="quantity" type="number" min="1" value="1" required /></label>
+                  <label><span>Référence à scanner</span><input name="reference" type="text" autocomplete="off" spellcheck="false" aria-describedby="reference-feedback" required /></label>
+                  <label><span>N° de chariot</span><input name="chariot" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="18" required /></label>
+                  <p id="reference-feedback" class="reference-feedback" role="alert" hidden></p>
+                  <label id="reference-choice" hidden><span>Article correspondant</span><select name="articleChoice"></select></label>
+                  <label><span>▦ Projet</span><input name="project" readonly /></label>
+                  <label><span>◆ Version</span><input name="version" readonly /></label>
+                  <label><span>⚙ Coiffe</span><input name="coiffe" readonly /></label>
+                  <label><span># Quantité totale (500 max.)</span><input name="quantity" type="number" min="1" max="500" step="1" value="1" required /></label>
                 </div>
-                <div id="print-status" class="print-status ready">
+                <div id="print-status" class="print-status" aria-live="polite">
                   <span>✓</span>
-                  <div><strong>Prêt à imprimer</strong><small>Sélectionnez un article et une quantité.</small></div>
+                  <div><strong>En attente</strong><small>Scannez une référence pour commencer.</small></div>
                 </div>
                 <div class="print-actions">
                   <button type="button" class="secondary" id="print-reset">↻ Réinitialiser</button>
@@ -265,6 +268,7 @@
                     <tr>
                       <th>ID unique</th><th>Date / heure</th><th>Projet</th><th>Version</th>
                       <th>Coiffe</th><th>Référence</th><th>Quantité</th><th>Format</th>
+                      <th>N° de chariot</th>
                       <th>Opérateur</th><th>Statut</th><th>Action</th>
                     </tr>
                   </thead>
@@ -1026,6 +1030,6 @@
     </dialog>
 
     <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
-    <script src="/app.js?v=20261208printer-choice"></script>
+    <script src="/app.js?v=20261210scan-cart"></script>
   </body>
 </html>

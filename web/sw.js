@@ -1,4 +1,4 @@
-const CACHE_NAME = "stock-decoupe-v20261208-printer-choice";
+const CACHE_NAME = "stock-decoupe-v20261210-scan-cart";
 const APP_SHELL = [
   "/",
   "/index.html",
