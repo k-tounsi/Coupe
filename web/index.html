@@ -14,7 +14,7 @@
     <link rel="icon" type="image/png" href="/sage-favicon.png" />
     <link rel="apple-touch-icon" href="/sage-favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=referentiel-codes-barres" />
+    <link rel="stylesheet" href="/styles.css?v=numero-chariot" />
   </head>
   <body>
     <main id="login-screen" class="login-screen">
@@ -921,6 +921,35 @@
       </main>
     </div>
 
+    <dialog id="stock-cell-dialog" class="stock-cell-dialog" aria-labelledby="stock-cell-title" aria-describedby="stock-cell-context">
+      <header class="stock-cell-heading">
+        <div>
+          <h2 id="stock-cell-title">Détail du stock</h2>
+          <p id="stock-cell-context"></p>
+        </div>
+        <form method="dialog">
+          <button type="submit" class="secondary" autofocus>Fermer</button>
+        </form>
+      </header>
+      <p id="stock-cell-summary" role="status"></p>
+      <div id="stock-cell-table" class="table-wrap" hidden tabindex="0" role="region" aria-label="Étiquettes en stock">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">N° de chariot</th>
+              <th scope="col">Étiquette</th>
+              <th scope="col">Référence</th>
+              <th scope="col">Pièces</th>
+              <th scope="col">Entrée en stock</th>
+              <th scope="col">Impression</th>
+              <th scope="col">Observation</th>
+            </tr>
+          </thead>
+          <tbody id="stock-cell-labels"></tbody>
+        </table>
+      </div>
+    </dialog>
+
     <dialog id="print-confirm-dialog" class="print-confirm-dialog">
       <form method="dialog">
         <div class="print-confirm-heading">
@@ -1032,6 +1061,6 @@
     </dialog>
 
     <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
-    <script src="/app.js?v=referentiel-codes-barres"></script>
+    <script src="/app.js?v=numero-chariot"></script>
   </body>
 </html>

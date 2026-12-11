@@ -13,13 +13,14 @@ import tempfile
 import shutil
 from base64 import b64encode
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from functools import wraps
 from uuid import uuid4
 from xml.sax.saxutils import escape
 
 import bcrypt
 import psycopg
-from flask import Flask, jsonify, request, send_file
+from flask import Flask, g, jsonify, request, send_file
 from psycopg.rows import dict_row
 from openpyxl import Workbook, load_workbook
 from reportlab.graphics.barcode import code128, createBarcodeDrawing
@@ -180,6 +181,9 @@ def init_db():
             )
             cur.execute(
                 "ALTER TABLE articles_referentiel ADD COLUMN IF NOT EXISTS designation TEXT NOT NULL DEFAULT ''"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_articles_reference_lower ON articles_referentiel (LOWER(reference))"
             )
             cur.execute(
                 """
@@ -428,7 +432,7 @@ def get_bearer_user():
 def require_auth(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        user = get_bearer_user()
+        user = g.bearer_user
         if not user:
             return jsonify({"error": "Authentification requise"}), 401
         return fn(user, *args, **kwargs)
@@ -439,6 +443,7 @@ def require_auth(fn):
 def role_route_guard():
     path = request.path or ""
     user = get_bearer_user()
+    g.bearer_user = user
     if not user:
         return None
     if request.endpoint == "reprint_label" and request.method == "POST":
@@ -701,7 +706,7 @@ def scan_reference(user):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, reference, projet, version, coiffe
+                SELECT id, reference, projet, version, coiffe, conditionnement_std
                 FROM articles_referentiel
                 WHERE LOWER(reference) = LOWER(%s)
                 ORDER BY projet, version, coiffe, id
@@ -728,6 +733,10 @@ def parse_print_quantity(value):
 def labels_preview(user):
     data = request.get_json(silent=True) or {}
     article_id = data.get("articleId")
+    pdf_requested = request.accept_mimetypes.best_match(["application/json", "application/pdf"]) == "application/pdf"
+    chariot = data.get("chariot")
+    if pdf_requested and not re.fullmatch(r"[0-9]{1,18}", str(chariot)):
+        return jsonify({"error": "Le numéro de chariot doit être un entier."}), 400
     try:
         quantity = parse_print_quantity(data.get("quantity"))
     except ValueError as error:
@@ -745,6 +754,9 @@ def labels_preview(user):
                 (article_id,),
             )
             article = cur.fetchone()
+            if article and pdf_requested:
+                cur.execute("SELECT default_format FROM printer_config WHERE id = 1")
+                printer = cur.fetchone()
     if not article:
         return jsonify({"error": "Référence inconnue"}), 404
 
@@ -754,6 +766,15 @@ def labels_preview(user):
     labels = [{"quantity": cstd, "type": "complet"} for _ in range(complete)]
     if remainder:
         labels.append({"quantity": remainder, "type": "reliquat"})
+    if pdf_requested:
+        pdf = build_label_pdf(
+            article, [label["quantity"] for label in labels], ["APERCU-00000000"] * len(labels),
+            printer["default_format"] if printer else "A5_PAYSAGE",
+            chariot=chariot, printed_by=user["nom_complet"],
+        )
+        response = send_file(io.BytesIO(pdf), mimetype="application/pdf", download_name="apercu-etiquettes.pdf")
+        response.headers["Cache-Control"] = "no-store"
+        return response
     return jsonify(
         {
             "article": article,
@@ -842,7 +863,10 @@ def labels_print(user):
                     )
                     created.append(row["id_unique"])
 
-                pdf = build_label_pdf(article, label_quantities, created, label_format)
+                pdf = build_label_pdf(
+                    article, label_quantities, created, label_format,
+                    chariot=chariot, printed_by=user["nom_complet"],
+                )
                 if direct:
                     cur.execute(
                         """
@@ -1006,7 +1030,7 @@ def print_pdf_direct(pdf_bytes, host, port=9100, page_format="A5_PAYSAGE"):
     output_path = pdf_path + ".pcl"
     try:
         gs_binary = shutil.which("gs") or "/usr/bin/gs"
-        job = None
+        payload = pdf_bytes
         job_mode = "PDF"
         if os.path.exists(gs_binary):
             try:
@@ -1035,21 +1059,20 @@ def print_pdf_direct(pdf_bytes, host, port=9100, page_format="A5_PAYSAGE"):
                     with open(output_path, "rb") as pcl_file:
                         pcl_bytes = pcl_file.read()
                     if pcl_bytes:
-                        job = (
-                            b"\x1b%-12345X@PJL ENTER LANGUAGE=PCL\r\n"
-                            + pcl_bytes
-                            + b"\x1b%-12345X"
-                        )
+                        payload = b"\x1bE" + pcl_bytes + b"\x1bE"
                         job_mode = "PCL"
             except (OSError, subprocess.SubprocessError):
-                job = None
-        if job is None:
-            job = (
-                b"\x1b%-12345X@PJL ENTER LANGUAGE=PDF\r\n"
-                + pdf_bytes
-                + b"\x1b%-12345X"
-            )
-            job_mode = "PDF"
+                pass
+        job_name = f"TC-{uuid4().hex[:20]}"
+        uel = b"\x1b%-12345X"
+        job = (
+            uel
+            + f'@PJL JOB NAME="{job_name}"\r\n@PJL ENTER LANGUAGE={job_mode}\r\n'.encode("ascii")
+            + payload
+            + uel
+            + f'@PJL EOJ NAME="{job_name}"\r\n'.encode("ascii")
+            + uel
+        )
         with socket.create_connection((host, int(port)), timeout=8) as connection:
             connection.settimeout(8)
             connection.sendall(job)
@@ -1080,7 +1103,10 @@ def print_pdf_direct(pdf_bytes, host, port=9100, page_format="A5_PAYSAGE"):
                 pass
 
 
-def build_label_pdf(article, quantities, unique_ids, page_format="A5_PAYSAGE", duplicate=False):
+def build_label_pdf(
+    article, quantities, unique_ids, page_format="A5_PAYSAGE", duplicate=False,
+    *, chariot=None, printed_by=None,
+):
     output = io.BytesIO()
     page_format = normalize_page_format(page_format)
     width_mm, height_mm = PAGE_FORMATS[page_format]
@@ -1088,6 +1114,33 @@ def build_label_pdf(article, quantities, unique_ids, page_format="A5_PAYSAGE", d
     pdf = canvas.Canvas(output, pagesize=page_size)
     width, height = page_size
     sage_green = HexColor("#20b765")
+    printed_at = utc_now().astimezone(ZoneInfo("Africa/Tunis")) if printed_by is not None else None
+
+    def draw_fitted_field(text, x, y, size, max_width, *, centered=False):
+        while size > 8 and pdf.stringWidth(text, "Helvetica-Bold", size) > max_width:
+            size -= 0.5
+        pdf.setFont("Helvetica-Bold", size)
+        if pdf.stringWidth(text, "Helvetica-Bold", size) > max_width:
+            while text and pdf.stringWidth(text + "...", "Helvetica-Bold", size) > max_width:
+                text = text[:-1]
+            text += "..."
+        if centered:
+            pdf.drawCentredString(x, y, text)
+        else:
+            pdf.drawString(x, y, text)
+
+    def draw_print_details(x, y, available_width):
+        pdf.setFillColor(black)
+        draw_fitted_field(f"Imprimé le {printed_at:%d/%m/%Y à %H:%M}", x, y, 12, available_width)
+        draw_fitted_field(f"Imprimé par {printed_by}", x, y - 7 * mm, 12, available_width)
+        pdf.setStrokeColor(sage_green)
+        pdf.setLineWidth(1)
+        pdf.setFont("Helvetica", 12)
+        for index, label in enumerate(("Complet", "Incomplet")):
+            box_y = y - (17 + index * 8) * mm
+            pdf.rect(x, box_y, 7 * mm, 5 * mm)
+            pdf.drawString(x + 10 * mm, box_y + 1 * mm, label)
+
     for index, (quantity, unique_id) in enumerate(zip(quantities, unique_ids)):
         if index:
             pdf.showPage()
@@ -1107,27 +1160,14 @@ def build_label_pdf(article, quantities, unique_ids, page_format="A5_PAYSAGE", d
             project_x = margin + 2 * mm
             project_y = top - 12 * mm
             pdf.setFillColor(black)
-            def draw_exact_field(text, x, y, initial_size, max_width):
-                size = initial_size
-                while size > 8 and pdf.stringWidth(text, "Helvetica-Bold", size) > max_width:
-                    size -= 0.5
-                pdf.setFont("Helvetica-Bold", size)
-                if pdf.stringWidth(text, "Helvetica-Bold", size) <= max_width:
-                    pdf.drawString(x, y, text)
-                    return
-                clipped = text
-                while clipped and pdf.stringWidth(clipped + "...", "Helvetica-Bold", size) > max_width:
-                    clipped = clipped[:-1]
-                pdf.drawString(x, y, (clipped + "...") if clipped else "")
-
             project_text = f"Project : {article['projet']}"
-            draw_exact_field(project_text, project_x, project_y, 24, 120 * mm)
+            draw_fitted_field(project_text, project_x, project_y, 24, 120 * mm)
 
             if duplicate:
                 chip_width = 36 * mm
                 chip_height = 14 * mm
                 chip_x = width - margin - chip_width - 2 * mm
-                chip_y = top - 28 * mm
+                chip_y = top - (15 if printed_at else 28) * mm
                 pdf.setFillColor(brand_blue)
                 pdf.roundRect(chip_x, chip_y, chip_width, chip_height, 3 * mm, fill=1, stroke=0)
                 pdf.setFillColor(HexColor("#ffffff"))
@@ -1140,9 +1180,15 @@ def build_label_pdf(article, quantities, unique_ids, page_format="A5_PAYSAGE", d
             field_step = 12 * mm
             pdf.setFillColor(black)
             full_field_width = width - 2 * margin - 4 * mm
-            draw_exact_field(f"Version : {article.get('version', '')}", field_x, field_y, 22, full_field_width)
-            draw_exact_field(f"Reference : {article['reference']}", field_x, field_y - field_step, 22, full_field_width)
-            draw_exact_field(f"Coiffe : {article.get('coiffe', '')}", field_x, field_y - 2 * field_step, 20, full_field_width)
+            details_x = width - margin - 63 * mm
+            left_field_width = details_x - field_x - 3 * mm if printed_at else full_field_width
+            coiffe_y = field_y - 2 * field_step
+            draw_fitted_field(f"Version : {article.get('version', '')}", field_x, field_y, 22, left_field_width)
+            draw_fitted_field(f"Reference : {article['reference']}", field_x, field_y - field_step, 22, left_field_width)
+            draw_fitted_field(f"Coiffe : {article.get('coiffe', '')}", field_x, coiffe_y, 20, left_field_width)
+            if printed_at:
+                draw_print_details(details_x, top - (22 if duplicate else 15) * mm, 61 * mm)
+            pdf.setFillColor(black)
 
             designation_text = f"Designation : {article.get('designation', '')}"
             designation_y = field_y - 3 * field_step
@@ -1162,6 +1208,25 @@ def build_label_pdf(article, quantities, unique_ids, page_format="A5_PAYSAGE", d
             bottom_zone_gap = 2 * mm
             quantity_zone_x = bottom_zone_x + bottom_zone_width + bottom_zone_gap
             quantity_zone_width = width - margin - 2 * mm - quantity_zone_x
+
+            if chariot is not None:
+                chariot_center = bottom_zone_x + bottom_zone_width / 2
+                pdf.setFont("Helvetica-Bold", 12)
+                pdf.drawCentredString(chariot_center, bottom_top + 27 * mm, "Chariot n°")
+                draw_fitted_field(
+                    str(chariot), chariot_center, bottom_top + 6 * mm, 68,
+                    bottom_zone_width - 6 * mm, centered=True,
+                )
+
+            stamp_width = 72 * mm
+            stamp_height = 27 * mm
+            stamp_x = width - margin - 5 * mm - stamp_width
+            stamp_y = bottom_top + 2 * mm
+            pdf.setStrokeColor(black)
+            pdf.setLineWidth(1.3)
+            pdf.rect(stamp_x, stamp_y, stamp_width, stamp_height)
+            pdf.setFont("Helvetica-Bold", 13)
+            pdf.drawCentredString(stamp_x + stamp_width / 2, stamp_y + stamp_height - 6 * mm, "Tampon de validation")
 
             pdf.setFillColor(HexColor("#ffffff"))
             pdf.setStrokeColor(brand_blue)
@@ -1289,16 +1354,23 @@ def build_label_pdf(article, quantities, unique_ids, page_format="A5_PAYSAGE", d
             pdf.drawCentredString(margin + left_width / 2, top - 12 * mm, "DUPLICATA")
             pdf.setFillColor(black)
 
+        if chariot is not None:
+            draw_fitted_field(
+                f"Chariot n° {chariot}", stamp_x - 12 * mm, top - 52 * mm, 12, stamp_width + 10 * mm,
+            )
+        if printed_at:
+            draw_print_details(stamp_x - 12 * mm, top - 14 * mm, stamp_width + 10 * mm)
+
         stamp_height = 52 * mm
         stamp_y = height - margin - stamp_height - 2 * mm
         pdf.setStrokeColor(sage_green)
         pdf.setLineWidth(1.5)
-        pdf.rect(stamp_x, stamp_y, stamp_width, stamp_height)
-        pdf.setFillColor(sage_green)
-        pdf.setFont("Helvetica-Bold", 16)
-        pdf.drawCentredString(stamp_x + stamp_width / 2, stamp_y + stamp_height - 11 * mm, "TAMPON")
-        pdf.setFont("Helvetica-Bold", 16)
-        pdf.drawCentredString(stamp_x + stamp_width / 2, stamp_y + stamp_height - 18 * mm, "/ VISA")
+        if not printed_at:
+            pdf.rect(stamp_x, stamp_y, stamp_width, stamp_height)
+            pdf.setFillColor(sage_green)
+            pdf.setFont("Helvetica-Bold", 16)
+            pdf.drawCentredString(stamp_x + stamp_width / 2, stamp_y + stamp_height - 11 * mm, "TAMPON")
+            pdf.drawCentredString(stamp_x + stamp_width / 2, stamp_y + stamp_height - 18 * mm, "/ VISA")
 
         barcode_zone_x = margin + 2 * mm
         barcode_zone_y = margin
@@ -1445,8 +1517,8 @@ def reprint_label(user, id_unique):
                     """
                     INSERT INTO etiquettes_unites
                         (id_unique, article_id, quantite, format_impression,
-                         statut, operateur_impression)
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                         statut, operateur_impression, numero_chariot)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
                     RETURNING id
                     """,
                     (
@@ -1456,6 +1528,7 @@ def reprint_label(user, id_unique):
                         "A5",
                         label["statut"],
                         user["nom_complet"],
+                        label.get("numero_chariot"),
                     ),
                 )
                 new_label = cur.fetchone()
@@ -1506,6 +1579,8 @@ def reprint_label(user, id_unique):
                     [printed_id],
                     page_format,
                     duplicate=True,
+                    chariot=label.get("numero_chariot"),
+                    printed_by=user["nom_complet"],
                 )
                 try:
                     print_pdf_direct(
@@ -1538,6 +1613,8 @@ def reprint_label(user, id_unique):
         [printed_id],
         page_format,
         duplicate=True,
+        chariot=label.get("numero_chariot"),
+        printed_by=user["nom_complet"],
     )
     if direct:
         return jsonify({
@@ -2277,6 +2354,44 @@ def dashboard(user):
     )
 
 
+@app.get("/api/dashboard/stock-cell")
+@require_auth
+def dashboard_stock_cell(user):
+    coiffe = request.args.get("coiffe")
+    version = request.args.get("version")
+    status = request.args.get("status")
+    if coiffe is None or version is None or status not in ("COMPLET", "INCOMPLET"):
+        return jsonify({"error": "Sélection de stock invalide."}), 400
+
+    filters = []
+    params = [coiffe, version, status]
+    for key, column in (("project", "a.projet"), ("line", "a.ligne")):
+        value = request.args.get(key)
+        if value:
+            filters.append(f"AND {column} = %s")
+            params.append(value)
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT e.numero_chariot::text, e.id_unique, e.quantite,
+                       a.projet, a.reference, a.designation, a.ligne,
+                       e.date_entree, e.operateur_entree, e.date_impression,
+                       e.operateur_impression, e.description_statut
+                FROM etiquettes_unites e
+                JOIN articles_referentiel a ON a.id = e.article_id
+                WHERE a.coiffe = %s AND a.version = %s
+                  AND e.statut = 'EN_STOCK'
+                  AND COALESCE(e.etat_traitement, 'EN_COURS') = %s
+                  {" ".join(filters)}
+                ORDER BY e.numero_chariot ASC NULLS LAST, a.reference, e.id
+                """,
+                tuple(params),
+            )
+            return jsonify(cur.fetchall())
+
+
 @app.get("/api/dashboard/report.pptx")
 @require_auth
 def dashboard_report(user):
@@ -2812,6 +2927,39 @@ def stock_adjustment(user):
                 (label["id"], unique_id, reason, user["nom_complet"]),
             )
     return jsonify({"status": "ok"})
+
+
+@app.patch("/api/admin/labels/<id_unique>/cart")
+@require_admin
+def assign_label_cart(user, id_unique):
+    data = request.get_json(silent=True) or {}
+    chariot = data.get("chariot")
+    if not re.fullmatch(r"[0-9]{1,18}", str(chariot)):
+        return jsonify({"error": "Saisissez un numéro de chariot de 1 à 18 chiffres."}), 400
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE etiquettes_unites
+                SET numero_chariot = %s
+                WHERE id_unique = %s AND statut = 'EN_STOCK' AND numero_chariot IS NULL
+                RETURNING id, numero_chariot::text
+                """,
+                (chariot, id_unique),
+            )
+            label = cur.fetchone()
+            if not label:
+                return jsonify({"error": "L’étiquette a changé. Rouvrez le détail du stock."}), 409
+            cur.execute(
+                """
+                INSERT INTO mouvements_logs
+                    (etiquette_id, id_unique, type_action, message, operateur)
+                VALUES (%s, %s, 'MODIFICATION_CHARIOT', %s, %s)
+                """,
+                (label["id"], id_unique, f"Chariot n° {label['numero_chariot']} renseigné", user["nom_complet"]),
+            )
+    return jsonify({"numero_chariot": label["numero_chariot"]})
 
 
 @app.get("/api/admin/logins")

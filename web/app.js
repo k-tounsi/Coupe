@@ -5,9 +5,7 @@ const barcodeLoginForm = document.querySelector("#barcode-login-form");
 const toast = document.querySelector("#toast");
 let token = localStorage.getItem("tc_token");
 let currentUser = null;
-let kyoceraPrinterEnabled = false;
 let printerModelName = "Kyocera 1060";
-let printerFormatName = "A5_PAYSAGE";
 let scanMode = "ENTREE";
 let selectedDashboardLine = "";
 let dashboardTimer = null;
@@ -555,6 +553,11 @@ document.addEventListener("fullscreenchange", () => {
   fitDashboardTable();
 });
 
+const stockCellStatuses = {
+  COMPLET: { label: "Complet", style: "complete", quantity: "completePieces" },
+  INCOMPLET: { label: "Incomplet", style: "incomplete", quantity: "incompletePieces" },
+};
+
 function renderStockDashboard() {
   const projectTotals = new Map();
   dashboardSource.references.forEach((row) => {
@@ -579,17 +582,13 @@ function renderStockDashboard() {
       matrix.set(key, {
         coiffe: row.coiffe,
         version: row.version,
-        stockPieces: 0,
         completePieces: 0,
         incompletePieces: 0,
-        inProgressPieces: 0,
       });
     }
     const cell = matrix.get(key);
-    cell.stockPieces += row.stockPieces;
     cell.completePieces += row.completePieces || 0;
     cell.incompletePieces += row.incompletePieces || 0;
-    cell.inProgressPieces += row.inProgressPieces || 0;
   });
   const matrixRows = [...matrix.values()];
   const versions = [...new Set(matrixRows.map((row) => row.version))]
@@ -633,18 +632,20 @@ function renderStockDashboard() {
         <tr>
           <th scope="row" class="matrix-coiffe">${escapeHtml(coiffe)}</th>
           ${versions.map((version) => {
-            const cell = matrixRows.find((row) => row.coiffe === coiffe && row.version === version);
-            if (!cell) return '<td class="matrix-empty">—</td>';
-            const statusCount = [
-              cell.completePieces,
-              cell.incompletePieces,
-              cell.inProgressPieces,
-            ].filter((quantity) => quantity > 0).length;
+            const cell = matrix.get(JSON.stringify([coiffe, version]));
+            const statuses = Object.entries(stockCellStatuses).filter(([, status]) => cell?.[status.quantity] > 0);
+            if (!statuses.length) return '<td class="matrix-empty">—</td>';
             return `
               <td class="matrix-quantity-cell">
-                <div class="matrix-status-list matrix-status-count-${statusCount}">
-                  ${cell.completePieces ? `<span class="matrix-status-complete"><strong>${cell.completePieces.toLocaleString("fr-FR")}</strong><small>Complet</small></span>` : ""}
-                  ${cell.incompletePieces ? `<span class="matrix-status-incomplete"><strong>${cell.incompletePieces.toLocaleString("fr-FR")}</strong><small>Incomplet</small></span>` : ""}
+                <div class="matrix-status-list matrix-status-count-${statuses.length}">
+                  ${statuses.map(([status, { label, style, quantity }]) => {
+                    const pieces = cell[quantity].toLocaleString("fr-FR");
+                    return `<button type="button" class="matrix-status-${style}" aria-haspopup="dialog"
+                      data-stock-status="${status}" data-coiffe="${escapeHtml(coiffe)}" data-version="${escapeHtml(version)}"
+                      aria-label="${pieces} pièces, ${label}, ${escapeHtml(coiffe)}, ${escapeHtml(version)}">
+                      <strong>${pieces}</strong><small>${label}</small>
+                    </button>`;
+                  }).join("")}
                 </div>
               </td>
             `;
@@ -663,6 +664,105 @@ function renderStockDashboard() {
     `Actualisé à ${new Date().toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })} · Stock actuel uniquement`;
   fitDashboardTable();
 }
+
+document.querySelector(".stock-board-table").addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-stock-status]");
+  if (!button) return;
+
+  const { coiffe, version, stockStatus: status } = button.dataset;
+  const project = dashboardFilters.project;
+  const line = dashboardSource.selectedLine;
+  const params = new URLSearchParams({ coiffe, version, status });
+  if (project) params.set("project", project);
+  if (line) params.set("line", line);
+
+  const dialog = document.querySelector("#stock-cell-dialog");
+  const summary = document.querySelector("#stock-cell-summary");
+  const table = document.querySelector("#stock-cell-table");
+  const labels = document.querySelector("#stock-cell-labels");
+  const controller = new AbortController();
+  document.querySelector("#stock-cell-title").textContent = `Stock · ${stockCellStatuses[status].label}`;
+  document.querySelector("#stock-cell-context").textContent =
+    [coiffe || "Sans coiffe", version || "Sans version", project || "Tous les projets", line].filter(Boolean).join(" · ");
+  table.hidden = true;
+  labels.replaceChildren();
+  summary.textContent = "Chargement des étiquettes…";
+  dialog.showModal();
+  resetIdleTimer();
+
+  dialog.addEventListener("close", () => {
+    controller.abort();
+    const matchingButton = [...document.querySelectorAll("[data-stock-status]")].find(({ dataset }) =>
+      dataset.stockStatus === status && dataset.coiffe === coiffe && dataset.version === version
+    );
+    (matchingButton || document.querySelector("#dashboard-menu-button")).focus({ preventScroll: true });
+    resetIdleTimer();
+  }, { once: true });
+
+  try {
+    const rows = await api(`/api/dashboard/stock-cell?${params}`, {
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (controller.signal.aborted || !dialog.open) return;
+    if (!rows.length) {
+      summary.textContent = "Aucune étiquette en stock pour cette sélection.";
+      return;
+    }
+    const pieces = rows.reduce((total, row) => total + row.quantite, 0);
+    summary.textContent = `${pieces.toLocaleString("fr-FR")} pièces · ${rows.length.toLocaleString("fr-FR")} étiquette(s)`;
+    labels.innerHTML = rows.map((row) => `
+      <tr>
+        <th scope="row">${row.numero_chariot != null
+          ? escapeHtml(row.numero_chariot)
+          : currentUser?.role === "Administrateur"
+            ? `<form class="stock-cell-cart-form" data-label-id="${escapeHtml(row.id_unique)}">
+                <input name="chariot" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="18" required
+                  aria-label="Numéro de chariot pour ${escapeHtml(row.id_unique)}" placeholder="Non renseigné" />
+                <button type="submit" class="secondary">Enregistrer</button>
+              </form>`
+            : "Non renseigné"}</th>
+        <td>${escapeHtml(row.id_unique)}</td>
+        <td><strong>${escapeHtml(row.reference)}</strong><small>${escapeHtml(row.projet)} · ${escapeHtml(row.ligne)}</small>
+          ${row.designation ? `<small>${escapeHtml(row.designation)}</small>` : ""}</td>
+        <td>${row.quantite.toLocaleString("fr-FR")}</td>
+        <td>${formatDateTime(row.date_entree) || "—"}<small>${escapeHtml(row.operateur_entree || "")}</small></td>
+        <td>${formatDateTime(row.date_impression) || "—"}<small>${escapeHtml(row.operateur_impression || "")}</small></td>
+        <td>${escapeHtml(row.description_statut || "—")}</td>
+      </tr>
+    `).join("");
+    table.hidden = false;
+  } catch (error) {
+    if (!controller.signal.aborted && dialog.open) summary.textContent = `Chargement impossible. ${error.message}`;
+  }
+});
+
+document.querySelector("#stock-cell-labels").addEventListener("submit", async (event) => {
+  const form = event.target.closest(".stock-cell-cart-form");
+  if (!form) return;
+  event.preventDefault();
+  const input = form.elements.chariot;
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  button.disabled = true;
+  input.readOnly = true;
+  try {
+    const result = await api(`/api/admin/labels/${encodeURIComponent(form.dataset.labelId)}/cart`, {
+      method: "PATCH",
+      body: JSON.stringify({ chariot: input.value }),
+    });
+    const cell = form.closest("th");
+    cell.textContent = result.numero_chariot;
+    cell.tabIndex = -1;
+    cell.focus({ preventScroll: true });
+    showToast("Numéro de chariot enregistré.");
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    button.disabled = false;
+    input.readOnly = false;
+  }
+});
 
 document.querySelector("#dashboard-project-buttons").addEventListener("click", (event) => {
   const button = event.target.closest("[data-dashboard-project]");
@@ -777,21 +877,9 @@ document.querySelector("#detail-page-controls").addEventListener("click", (event
   renderDetailTable(filteredDashboardRows());
 });
 
-async function loadPrintSection() {
+function loadPrintSection() {
   printForm.elements.reference.focus();
-  await loadPrinterStatus();
   loadPrintedLabels();
-}
-
-async function loadPrinterStatus() {
-  try {
-    const status = await api("/api/printer/status");
-    kyoceraPrinterEnabled = Boolean(status.enabled && status.configured);
-    printerModelName = status.model || "Kyocera 1060";
-    printerFormatName = status.default_format || "A5_PAYSAGE";
-  } catch (error) {
-    kyoceraPrinterEnabled = false;
-  }
 }
 
 const printForm = document.querySelector("#print-form");
@@ -803,7 +891,8 @@ const choiceField = document.querySelector("#reference-choice");
 const referenceFeedback = document.querySelector("#reference-feedback");
 const printStatus = document.querySelector("#print-status");
 let referenceRequest = 0;
-let previewRequest = 0;
+let referenceTimer;
+let referenceLookup;
 let matchedArticles = [];
 let selectedArticle = null;
 let lastChariot = "";
@@ -822,6 +911,8 @@ function selectPrintArticle(article) {
 }
 
 function clearReferenceSelection() {
+  window.clearTimeout(referenceTimer);
+  referenceLookup?.abort();
   referenceRequest++;
   matchedArticles = [];
   articleChoice.replaceChildren();
@@ -830,7 +921,7 @@ function clearReferenceSelection() {
   selectPrintArticle(null);
 }
 
-async function lookupPrintReference() {
+async function lookupPrintReference(moveFocus = true) {
   const reference = referenceInput.value.trim();
   clearReferenceSelection();
   if (!reference) {
@@ -838,18 +929,24 @@ async function lookupPrintReference() {
     return;
   }
   const request = referenceRequest;
+  const controller = new AbortController();
+  referenceLookup = controller;
+  showPrintStatus("Recherche de la référence", reference);
   try {
-    const articles = await api(`/api/referentiel/scan?reference=${encodeURIComponent(reference)}`);
+    const articles = await api(`/api/referentiel/scan?reference=${encodeURIComponent(reference)}`, {
+      signal: controller.signal,
+      cache: "no-store",
+    });
     if (request !== referenceRequest) return;
     if (!articles.length) {
-      referenceInput.value = "";
+      showPrintStatus("En attente", "Vérifiez la référence scannée.");
       setReferenceFeedback("Référence introuvable dans la base.");
-      referenceInput.focus();
+      if (moveFocus) referenceInput.select();
       return;
     }
     if (articles.length === 1) {
       selectPrintArticle(articles[0]);
-      chariotInput.focus();
+      if (moveFocus) chariotInput.focus();
       return;
     }
     matchedArticles = articles;
@@ -858,19 +955,37 @@ async function lookupPrintReference() {
       articleChoice.add(new Option(`${article.projet} / ${article.version} / ${article.coiffe}`, article.id));
     }
     choiceField.hidden = false;
-    articleChoice.focus();
+    showPrintStatus("Plusieurs articles trouvés", "Sélectionnez l’article correspondant.");
+    if (moveFocus) articleChoice.focus();
   } catch (error) {
     if (request !== referenceRequest) return;
     setReferenceFeedback(error.message);
-    referenceInput.focus();
-    referenceInput.select();
+    showPrintStatus("Recherche impossible", error.message);
+    if (moveFocus) referenceInput.select();
+  } finally {
+    if (referenceLookup === controller) referenceLookup = null;
   }
 }
 
-referenceInput.addEventListener("input", clearReferenceSelection);
+referenceInput.addEventListener("input", (event) => {
+  clearReferenceSelection();
+  if (!event.isComposing && referenceInput.value.trim()) {
+    referenceTimer = window.setTimeout(() => lookupPrintReference(false), 200);
+  }
+});
+referenceInput.addEventListener("scan", () => lookupPrintReference());
 referenceInput.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" && (event.key !== "Tab" || event.shiftKey || selectedArticle || !referenceInput.value.trim())) return;
+  if (event.isComposing || !referenceInput.value.trim() ||
+      (event.key !== "Enter" && (event.key !== "Tab" || event.shiftKey || selectedArticle))) return;
   event.preventDefault();
+  if (selectedArticle) {
+    chariotInput.focus();
+    return;
+  }
+  if (!choiceField.hidden) {
+    articleChoice.focus();
+    return;
+  }
   lookupPrintReference();
 });
 articleChoice.addEventListener("change", () => {
@@ -887,24 +1002,25 @@ quantityInput.addEventListener("input", () => {
   previewLabels();
 });
 
-document.querySelector("#print-reset").addEventListener("click", () => {
+function resetPrintForm() {
   printForm.reset();
   lastChariot = "";
   quantityInput.setCustomValidity("");
   clearReferenceSelection();
   referenceInput.focus();
-});
+}
+document.querySelector("#print-reset").addEventListener("click", resetPrintForm);
 
 function showPrintStatus(title, message, ready = false) {
   printStatus.classList.toggle("ready", ready);
   printStatus.innerHTML = `<span>${ready ? "✓" : "…"}</span><div><strong>${escapeHtml(title)}</strong><small>${escapeHtml(message)}</small></div>`;
 }
 
-function setPrintConfirmMode(mode) {
+function setPrintConfirmMode(mode, direct) {
   const title = document.querySelector("#print-confirm-title");
   const subtitle = document.querySelector("#print-confirm-subtitle");
   const submit = document.querySelector("#print-confirm-submit");
-  if (mode === "reprint" && kyoceraPrinterEnabled) {
+  if (mode === "reprint" && direct) {
     title.textContent = "Réimprimer l'étiquette";
     subtitle.textContent = "A5 paysage 210 × 148 mm. L'étiquette conserve son ID unique.";
     submit.textContent = "Réimprimer directement";
@@ -915,7 +1031,7 @@ function setPrintConfirmMode(mode) {
   } else {
     title.textContent = "Confirmer le PDF A5";
     subtitle.textContent = "210 × 148 mm, paysage.";
-    submit.textContent = kyoceraPrinterEnabled
+    submit.textContent = direct
       ? "Imprimer directement"
       : "Télécharger le PDF A5";
   }
@@ -946,74 +1062,101 @@ async function loadPrintedLabels() {
 }
 
 document.querySelector("#labels-history-refresh").addEventListener("click", loadPrintedLabels);
-document.querySelector("#printed-labels-list").addEventListener("click", async (event) => {
+const printSubmit = printForm.querySelector('button[type="submit"]');
+const printerSelect = document.querySelector("#print-printer-select");
+let printPending = false;
+
+async function runPrintRequest(action) {
+  if (printPending) return;
+  printPending = true;
+  printSubmit.disabled = true;
+  try {
+    await action();
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    printPending = false;
+    printSubmit.disabled = false;
+  }
+}
+
+async function confirmPrint(dialog) {
+  dialog.returnValue = "";
+  const decision = await new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
+    dialog.showModal();
+  });
+  const printerId = printerSelect.value || undefined;
+  printerSelect.value = "";
+  dialog.returnValue = "";
+  return { confirmed: decision === "confirm", printerId };
+}
+
+document.querySelector("#printed-labels-list").addEventListener("click", (event) => {
   const button = event.target.closest("[data-reprint]");
-  if (!button) return;
+  if (button) runPrintRequest(() => reprintLabel(button.dataset.reprint));
+});
+
+async function reprintLabel(labelId) {
   const printer = await loadPrinterConfigForConfirmation();
   if (!printer) return;
-  setPrintConfirmMode("reprint");
+  const direct = printer.printers.some((item) => item.enabled);
+  setPrintConfirmMode("reprint", direct);
   const dialog = document.querySelector("#print-confirm-dialog");
   document.querySelector("#print-confirm-details").innerHTML = `
     <div><span>Nombre d'étiquettes</span><strong>1</strong></div>
-    <div><span>ID unique</span><strong>${escapeHtml(button.dataset.reprint)}</strong></div>
+    <div><span>ID unique</span><strong>${escapeHtml(labelId)}</strong></div>
     <div><span>Dimensions</span><strong>${printer.label_width_mm} × ${printer.label_height_mm} mm</strong></div>
-    <div class="${kyoceraPrinterEnabled ? "printer-ready" : "printer-pdf"}">
+    <div class="${direct ? "printer-ready" : "printer-pdf"}">
       <span>Mode d'impression</span>
-      <strong id="print-confirm-printer-name">${kyoceraPrinterEnabled ? "Choisissez l'imprimante 1 ou 2 ci-dessous" : "PDF A5 — impression directe disponible après configuration"}</strong>
+      <strong id="print-confirm-printer-name">${direct ? "Choisissez l'imprimante 1 ou 2 ci-dessous" : "PDF A5 — impression directe disponible après configuration"}</strong>
     </div>
   `;
-  dialog.showModal();
-  const decision = await new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
-  });
-  if (decision !== "confirm") return;
+  const { confirmed, printerId } = await confirmPrint(dialog);
+  if (!confirmed) return;
   try {
-    const response = await fetch(`/api/admin/labels/${encodeURIComponent(button.dataset.reprint)}/reprint`, {
+    const response = await fetch(`/api/admin/labels/${encodeURIComponent(labelId)}/reprint`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
       body: JSON.stringify({
         preserve: true,
-        direct: kyoceraPrinterEnabled,
-        printerId: kyoceraPrinterEnabled ? document.querySelector("#print-printer-select").value : undefined,
+        direct,
+        printerId,
       }),
     });
     if (!response.ok) throw new Error((await response.json()).error || "Réimpression impossible");
-    if (kyoceraPrinterEnabled && (response.headers.get("content-type") || "").includes("application/json")) {
+    if (direct && (response.headers.get("content-type") || "").includes("application/json")) {
       const result = await response.json();
       showToast(`Étiquette envoyée à ${result.printer} — ${result.id}`);
       loadPrintedLabels();
       return;
     }
-    await downloadLabelPdf(response, `duplicata-${button.dataset.reprint}.pdf`);
+    await downloadLabelPdf(response, `duplicata-${labelId}`);
     showToast("Duplicata A5 généré — à imprimer avec le pilote sélectionné");
   } catch (error) {
     showToast(error.message);
   }
-});
+}
 
-async function previewLabels() {
-  const request = ++previewRequest;
+function previewLabels() {
   if (!selectedArticle || !quantityInput.checkValidity()) {
     showPrintStatus("En attente", selectedArticle ? "Saisissez une quantité entière de 1 à 500." : "Scannez une référence pour commencer.");
     return;
   }
-  showPrintStatus("Calcul des étiquettes", "Vérification du conditionnement…");
-  try {
-    const result = await api("/api/labels/preview", {
-      method: "POST",
-      body: JSON.stringify({ articleId: selectedArticle.id, quantity: quantityInput.valueAsNumber }),
-    });
-    if (request !== previewRequest) return;
-    let message = `${result.complete} étiquette(s) complète(s) de ${result.cstd}`;
-    if (result.remainder) message += ` + 1 étiquette reliquat de ${result.remainder}`;
-    showPrintStatus("Étiquettes calculées", message, true);
-  } catch (error) {
-    if (request === previewRequest) showPrintStatus("Calcul impossible", error.message);
-  }
+  const cstd = selectedArticle.conditionnement_std;
+  const quantity = quantityInput.valueAsNumber;
+  const remainder = quantity % cstd;
+  let message = `${Math.floor(quantity / cstd)} étiquette(s) complète(s) de ${cstd}`;
+  if (remainder) message += ` + 1 étiquette reliquat de ${remainder}`;
+  showPrintStatus("Étiquettes calculées", message, true);
 }
 
-printForm.addEventListener("submit", async (event) => {
+printForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  runPrintRequest(printLabels);
+});
+
+async function printLabels() {
   if (!selectedArticle) {
     if (choiceField.hidden) await lookupPrintReference();
     else articleChoice.focus();
@@ -1023,6 +1166,8 @@ printForm.addEventListener("submit", async (event) => {
   const quantity = quantityInput.valueAsNumber;
   const chariot = chariotInput.value;
   const request = referenceRequest;
+  const formMatchesRequest = () => request === referenceRequest && articleId === selectedArticle?.id
+    && quantity === quantityInput.valueAsNumber && chariot === chariotInput.value;
 
   let preview;
   try {
@@ -1036,8 +1181,9 @@ printForm.addEventListener("submit", async (event) => {
   }
 
   const printer = await loadPrinterConfigForConfirmation();
-  if (!printer || request !== referenceRequest || articleId !== selectedArticle?.id || quantity !== quantityInput.valueAsNumber || chariot !== chariotInput.value) return;
-  setPrintConfirmMode("print");
+  if (!printer || !formMatchesRequest()) return;
+  const direct = printer.printers.some((item) => item.enabled);
+  setPrintConfirmMode("print", direct);
   const dialog = document.querySelector("#print-confirm-dialog");
   document.querySelector("#print-confirm-details").innerHTML = `
     <div><span>Nombre d'étiquettes</span><strong>${preview.labels.length}</strong></div>
@@ -1046,18 +1192,14 @@ printForm.addEventListener("submit", async (event) => {
     <div><span>Conditionnement</span><strong>${preview.cstd} pièces / étiquette</strong></div>
     <div><span>Référence</span><strong>${escapeHtml(preview.article.reference)}</strong></div>
     <div><span>Dimensions</span><strong>${printer.label_width_mm} × ${printer.label_height_mm} mm</strong></div>
-    <div class="${kyoceraPrinterEnabled ? "printer-ready" : "printer-pdf"}">
+    <div class="${direct ? "printer-ready" : "printer-pdf"}">
       <span>Mode d'impression</span>
-      <strong id="print-confirm-printer-name">${kyoceraPrinterEnabled ? "Choisissez l'imprimante 1 ou 2 ci-dessous" : "PDF A5 — impression directe disponible après configuration"}</strong>
+      <strong id="print-confirm-printer-name">${direct ? "Choisissez l'imprimante 1 ou 2 ci-dessous" : "PDF A5 — impression directe disponible après configuration"}</strong>
     </div>
     ${preview.remainder ? `<p class="remainder-note">Inclut 1 étiquette reliquat de ${preview.remainder} pièce(s).</p>` : ""}
   `;
-  dialog.showModal();
-  const decision = await new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
-  });
-  if (decision !== "confirm") return;
-  const confirmed = true;
+  const { confirmed, printerId } = await confirmPrint(dialog);
+  if (!confirmed || !formMatchesRequest()) return;
 
   try {
     const response = await fetch("/api/labels/print", {
@@ -1070,49 +1212,45 @@ printForm.addEventListener("submit", async (event) => {
         articleId: Number(articleId),
         quantity,
         chariot,
-        format: printerFormatName,
+        format: printer.default_format,
         confirmed,
-        direct: kyoceraPrinterEnabled,
-        printerId: kyoceraPrinterEnabled ? document.querySelector("#print-printer-select").value : undefined,
+        direct,
+        printerId,
       }),
     });
     if (!response.ok) {
       const body = await response.json();
       throw new Error(body.error || "Erreur d'impression");
     }
-    if (kyoceraPrinterEnabled && (response.headers.get("content-type") || "").includes("application/json")) {
+    if (direct && (response.headers.get("content-type") || "").includes("application/json")) {
       const result = await response.json();
       showToast(`${result.labels} étiquette(s) envoyée(s) à ${result.printer}`);
-      document.querySelector("#print-status").innerHTML =
-        `<span>✓</span><div><strong>Impression directe terminée</strong><small>${result.labels} étiquette(s) envoyée(s) à ${escapeHtml(result.printer)}</small></div>`;
-      loadPrintedLabels();
-      return;
+    } else {
+      await downloadLabelPdf(response, "etiquettes-decoupe-a5");
+      showToast("PDF A5 généré — à imprimer avec le pilote sélectionné");
     }
-    await downloadLabelPdf(response, "etiquettes-decoupe-a5.pdf");
-    showToast("PDF A5 généré — à imprimer avec le pilote sélectionné");
+    if (formMatchesRequest()) resetPrintForm();
     loadPrintedLabels();
   } catch (error) {
     showToast(error.message);
   }
-});
+}
 
 async function loadPrinterConfigForConfirmation() {
   try {
     const config = await api("/api/printer/status");
-    kyoceraPrinterEnabled = config.printers.some((printer) => printer.enabled);
-    printerFormatName = config.default_format;
-    const select = document.querySelector("#print-printer-select");
-    document.querySelector("#print-printer-field").hidden = !kyoceraPrinterEnabled;
-    select.required = kyoceraPrinterEnabled;
-    select.disabled = !kyoceraPrinterEnabled;
-    select.replaceChildren(new Option("Sélectionnez l'imprimante 1 ou 2", ""));
+    const direct = config.printers.some((printer) => printer.enabled);
+    document.querySelector("#print-printer-field").hidden = !direct;
+    printerSelect.required = direct;
+    printerSelect.disabled = !direct;
+    printerSelect.replaceChildren(new Option("Sélectionnez l'imprimante 1 ou 2", ""));
     for (const printer of config.printers) {
       const option = new Option(
         `${printer.name} — ${printer.model} — ${printer.ip_address || "Non configurée"}:${printer.port}`,
         printer.id,
       );
       option.disabled = !printer.enabled;
-      select.add(option);
+      printerSelect.add(option);
     }
     return config;
   } catch (error) {
@@ -1126,17 +1264,21 @@ document.querySelector("#print-printer-select").addEventListener("change", (even
     event.target.selectedOptions[0].textContent;
 });
 
-async function downloadLabelPdf(response, filename) {
+function readLabelPdf(response) {
   if (!(response.headers.get("content-type") || "").includes("application/pdf")) {
     throw new Error("Le serveur n'a pas renvoyé un document PDF.");
   }
-  const blob = await response.blob();
+  return response.blob();
+}
+
+async function downloadLabelPdf(response, filename) {
+  const blob = await readLabelPdf(response);
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = filename;
+  link.download = `${filename}-${Date.now()}.pdf`;
   link.click();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
 document.querySelectorAll(".mode-button[data-mode]").forEach((button) => {
@@ -1926,9 +2068,7 @@ async function loadPrinterConfig() {
     form.elements.labelWidthMm.value = config.label_width_mm || 210;
     form.elements.labelHeightMm.value = config.label_height_mm || 148;
     applyPrinterFormat(format);
-    kyoceraPrinterEnabled = Boolean(config.enabled && config.ip_address);
     printerModelName = config.model || "Kyocera 1060";
-    printerFormatName = config.default_format || "A5_PAYSAGE";
     updatePrinterConfigState(config);
   } catch (error) {
     showToast(error.message);
@@ -1985,9 +2125,7 @@ document.querySelector("#printer-config-form").addEventListener("submit", async 
       }),
     });
     updatePrinterConfigState(config);
-    kyoceraPrinterEnabled = Boolean(config.enabled);
     printerModelName = config.model || "Kyocera 1060";
-    printerFormatName = config.default_format || formData.get("format") || "A5_PAYSAGE";
     showToast(config.enabled
       ? `Impression directe ${printerModelName} activée`
       : "Configuration imprimante enregistrée");
@@ -2061,7 +2199,7 @@ document.querySelector("#printer-print-test").addEventListener("click", async ()
       showToast(result.message || `Commande de test PCL 5 envoyée à ${printerModelName}`);
       return;
     }
-    await downloadLabelPdf(response, "test-kyocera-a5.pdf");
+    await downloadLabelPdf(response, "test-kyocera-a5");
     showToast("Test A5 téléchargé — aucune impression réseau envoyée");
   } catch (error) {
     showToast(error.message);

@@ -1958,23 +1958,26 @@ body.dashboard-immersive .stock-dashboard-actions button {
 .matrix-status-count-1 { grid-template-columns: minmax(0, 1fr); }
 .matrix-status-count-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .matrix-status-count-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.matrix-status-list > span {
+.matrix-status-list > button {
   display: grid;
   align-content: center;
+  container-type: inline-size;
   min-width: 0;
   border-radius: 8px;
   padding: 4px 3px;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
+.matrix-status-list > button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.matrix-status-count-2 strong { overflow-wrap: anywhere; }
 .matrix-status-list strong {
-  font-size: var(--matrix-status-number-size, clamp(32px, 3vw, 48px));
+  font-size: min(var(--matrix-status-number-size, 48px), max(12px, 44cqw));
   line-height: 1;
   font-weight: 950;
 }
 .matrix-status-list small {
   margin-top: 4px;
-  font-size: var(--matrix-status-label-size, 12px);
+  font-size: min(var(--matrix-status-label-size, 12px), max(7px, 17cqw));
   font-weight: 850;
   letter-spacing: .1px;
 }
@@ -1982,7 +1985,7 @@ body.dashboard-immersive .stock-dashboard-actions button {
   min-height: 28px;
   gap: 2px;
 }
-.stock-board-table-wrap.stock-table-dense .matrix-status-list > span {
+.stock-board-table-wrap.stock-table-dense .matrix-status-list > button {
   padding: 1px 2px;
 }
 .stock-board-table-wrap.stock-table-dense .matrix-status-list strong {
@@ -1995,14 +1998,14 @@ body.dashboard-immersive .stock-dashboard-actions button {
   line-height: 1;
 }
 .dashboard-idle .matrix-status-list strong {
-  font-size: var(--matrix-status-number-size, clamp(40px, 3.6vw, 58px));
+  font-size: min(var(--matrix-status-number-size, 58px), max(12px, 44cqw));
 }
 .dashboard-idle .matrix-status-list small {
-  font-size: var(--matrix-status-label-size, clamp(13px, 1.1vw, 17px));
+  font-size: min(var(--matrix-status-label-size, 17px), max(7px, 17cqw));
 }
 .dashboard-idle .stock-board-table tfoot { display: none; }
 .dashboard-idle .matrix-status-list { min-height: 44px; gap: 4px; }
-.dashboard-idle .matrix-status-list > span { padding: 4px 3px; }
+.dashboard-idle .matrix-status-list > button { padding: 4px 3px; }
 .stock-board-table td.matrix-quantity-cell { padding: 2px 3px; }
 .stock-board-table th.matrix-coiffe,
 .stock-board-table th.matrix-version { padding-top: 6px; padding-bottom: 6px; }
@@ -2065,6 +2068,30 @@ body.dashboard-immersive:not(.dashboard-menu-open) .stock-board-table tbody tr {
 .matrix-status-complete { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
 .matrix-status-incomplete { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
 .matrix-status-progress { background: #ffedd5; color: #9a3412; border: 1px solid #fdba74; }
+.stock-cell-dialog {
+  width: min(1100px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  padding: clamp(12px, 2vw, 24px);
+  border: 0;
+  border-radius: 14px;
+  box-shadow: 0 24px 70px rgba(4, 24, 14, .28);
+  color: #173225;
+}
+.stock-cell-dialog::backdrop { background: rgba(4, 24, 14, .62); }
+.stock-cell-heading { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
+.stock-cell-heading h2 { margin: 0; }
+.stock-cell-heading p { margin: 6px 0 0; overflow-wrap: anywhere; }
+#stock-cell-summary { margin: 16px 0 10px; font-weight: 700; }
+#stock-cell-table { max-height: 59vh; overflow: auto; border: 1px solid #dce7e0; border-radius: 8px; }
+#stock-cell-table table { min-width: 800px; font-size: 13px; }
+#stock-cell-table th, #stock-cell-table td { padding: 9px 12px; text-align: left; vertical-align: top; }
+#stock-cell-table thead th { position: sticky; top: 0; background: #e8f2ec; }
+#stock-cell-table tbody tr:nth-child(even) { background: #f5f9f6; }
+#stock-cell-table th:first-child { white-space: nowrap; }
+#stock-cell-table small { display: block; color: #52665b; }
+.stock-cell-cart-form { display: grid; justify-items: start; gap: 5px; }
+.stock-cell-cart-form input { width: 15ch; padding: 5px 6px; font-size: 12px; }
+.stock-cell-cart-form button { padding: 5px 7px; font-size: 11px; }
 .stock-board-table td.matrix-empty {
   background: #fafbfa;
   color: #94a3b8;

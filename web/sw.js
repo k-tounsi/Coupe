@@ -1,9 +1,9 @@
-const CACHE_NAME = "stock-decoupe-v20261210-scan-cart";
+const CACHE_NAME = "stock-decoupe-numero-chariot";
 const APP_SHELL = [
   "/",
   "/index.html",
-  "/styles.css",
-  "/app.js",
+  "/styles.css?v=numero-chariot",
+  "/app.js?v=numero-chariot",
   "/sage-logo.png",
   "/sage-favicon.png"
 ];

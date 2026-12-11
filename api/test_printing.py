@@ -156,6 +156,50 @@ class PrintingTests(unittest.TestCase):
         printer.assert_called_once()
         self.assertEqual(printer.call_args.args[3], "A5_PAYSAGE")
 
+    def test_pdf_preview_retains_cart_and_validation_stamp_without_printing(self):
+        with patch.object(application, "get_connection") as connection, patch.object(
+            application, "print_pdf_direct",
+        ) as printer:
+            cursor = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchone.side_effect = [self.article, {"default_format": "A5_PAYSAGE"}]
+            response = self.client.post(
+                "/api/labels/preview", headers={"Accept": "application/pdf"},
+                json={"articleId": 7, "quantity": 21, "chariot": "001234567890123456", "direct": True},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "application/pdf")
+        self.assert_a5(response.data, 2)
+        content = pdf_content(response.data)
+        for text in (b"001234567890123456", b"Tampon de validation", b"APERCU-00000000"):
+            self.assertEqual(content.count(text), 2)
+        self.assertTrue(all(call.args[0].lstrip().startswith("SELECT") for call in cursor.execute.call_args_list))
+        printer.assert_not_called()
+
+    def test_successive_jetdirect_jobs_have_distinct_payloads_and_boundaries(self):
+        with patch.object(application.os.path, "exists", return_value=False), patch.object(
+            application.socket, "create_connection",
+        ) as connect:
+            connection = connect.return_value.__enter__.return_value
+            connection.recv.return_value = b""
+            for pdf in (b"%PDF-first", b"%PDF-second"):
+                self.assertEqual(application.print_pdf_direct(pdf, "192.0.2.1"), "PDF")
+
+        uel = b"\x1b%-12345X"
+        jobs = [call.args[0] for call in connection.sendall.call_args_list]
+        self.assertEqual(len(jobs), 2)
+        names = []
+        for job, pdf in zip(jobs, (b"%PDF-first", b"%PDF-second")):
+            start, payload, end, trailing = job.split(uel)
+            self.assertEqual(start + trailing, b"")
+            header, language, document = payload.split(b"\r\n", 2)
+            self.assertEqual(language, b"@PJL ENTER LANGUAGE=PDF")
+            self.assertEqual(document, pdf)
+            name = header.removeprefix(b"@PJL JOB NAME=")
+            self.assertTrue(name.startswith(b'"TC-'))
+            self.assertEqual(end, b"@PJL EOJ NAME=" + name + b"\r\n")
+            names.append(name)
+        self.assertNotEqual(*names)
+
     def test_explicit_printer_choice_routes_print_and_reprint(self):
         config = {
             "enabled": True, "ip_address": None, "port": 9100,
