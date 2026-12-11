@@ -1132,7 +1132,12 @@ def build_label_pdf(
     def draw_print_details(x, y, available_width):
         pdf.setFillColor(black)
         draw_fitted_field(f"Imprimé le {printed_at:%d/%m/%Y à %H:%M}", x, y, 12, available_width)
-        draw_fitted_field(f"Imprimé par {printed_by}", x, y - 7 * mm, 12, available_width)
+        operator_text = f"Imprimé par {printed_by}"
+        if pdf.stringWidth(operator_text, "Helvetica-Bold", 8) > available_width:
+            draw_fitted_field("Imprimé par", x, y - 6 * mm, 9, available_width)
+            draw_fitted_field(printed_by, x, y - 10 * mm, 10, available_width)
+        else:
+            draw_fitted_field(operator_text, x, y - 7 * mm, 12, available_width)
         pdf.setStrokeColor(sage_green)
         pdf.setLineWidth(1)
         pdf.setFont("Helvetica", 12)
@@ -1140,6 +1145,72 @@ def build_label_pdf(
             box_y = y - (17 + index * 8) * mm
             pdf.rect(x, box_y, 7 * mm, 5 * mm)
             pdf.drawString(x + 10 * mm, box_y + 1 * mm, label)
+
+    def fitted_barcode(value, available_width, bar_height):
+        module_width = 0.34 * mm
+        quiet_zone = 12 * module_width
+        barcode = code128.Code128(
+            value, barWidth=module_width, barHeight=bar_height, lquiet=quiet_zone, rquiet=quiet_zone,
+        )
+        if barcode.width > available_width:
+            scale = available_width / barcode.width
+            barcode = code128.Code128(
+                value, barWidth=module_width * scale, barHeight=bar_height,
+                lquiet=quiet_zone * scale, rquiet=quiet_zone * scale,
+            )
+        return barcode
+
+    def draw_label_stub(x, right, top, bottom, quantity, unique_id):
+        pdf.saveState()
+        pdf.setStrokeColor(HexColor("#6b7280"))
+        pdf.setLineWidth(0.7)
+        pdf.setDash(3 * mm, 2 * mm)
+        pdf.line(x, bottom, x, top)
+        pdf.setDash()
+        text_x = x + 4 * mm
+        text_width = right - text_x - 2 * mm
+        center = (x + right) / 2
+        qr_size = 23 * mm
+        qr_x = right - qr_size
+        qr = createBarcodeDrawing("QR", value=unique_id, width=qr_size, height=qr_size, barLevel="M", barBorder=4)
+        qr.drawOn(pdf, qr_x, top - qr_size)
+        pdf.setFillColor(black)
+        for index, (label, value) in enumerate((
+            ("Project", article["projet"]),
+            ("Version", article.get("version")),
+            ("Référence", article["reference"]),
+            ("Coiffe", article.get("coiffe")),
+            ("Chariot n°", chariot),
+            ("Quantité", f"{quantity} pcs"),
+        )):
+            label_y = top - (4 + index * 7.8 + (4 if index >= 2 else 0)) * mm
+            value_width = qr_x - text_x - 1 * mm if index < 2 else text_width
+            pdf.setFont("Helvetica", 8)
+            pdf.drawString(text_x, label_y, label)
+            draw_fitted_field(str(value) if value not in (None, "") else "–", text_x, label_y - 3.4 * mm, 10, value_width)
+
+        bar_height = 18 * mm
+        barcode = fitted_barcode(unique_id, 70 * mm, bar_height)
+        barcode_y = bottom + 43 * mm - barcode.width / 2
+        pdf.saveState()
+        pdf.translate(x + 21 * mm, barcode_y)
+        pdf.rotate(90)
+        barcode.drawOn(pdf, 0, 0)
+        pdf.restoreState()
+        draw_fitted_field(unique_id, center, bottom + 2 * mm, 9, text_width, centered=True)
+
+        stamp_x = x + 23 * mm
+        stamp_y = barcode_y + barcode.lquiet
+        stamp_width = right - stamp_x
+        stamp_height = barcode.width - barcode.lquiet - barcode.rquiet
+        stamp_center = stamp_x + stamp_width / 2
+        pdf.setStrokeColor(black)
+        pdf.setLineWidth(1)
+        pdf.rect(stamp_x, stamp_y, stamp_width, stamp_height)
+        pdf.setFont("Helvetica-Bold", 9)
+        pdf.drawCentredString(stamp_center, stamp_y + stamp_height - 5 * mm, "Tampon de")
+        pdf.drawCentredString(stamp_center, stamp_y + stamp_height - 9 * mm, "validation")
+        pdf.restoreState()
 
     for index, (quantity, unique_id) in enumerate(zip(quantities, unique_ids)):
         if index:
@@ -1152,21 +1223,24 @@ def build_label_pdf(
             bottom_y = margin
             bottom_height = 42 * mm
             bottom_top = bottom_y + bottom_height
+            printable_right = width - margin
+            stub_left = printable_right - 45 * mm
+            main_right = stub_left - 4 * mm
 
             pdf.setStrokeColor(brand_blue)
             pdf.setLineWidth(1.5)
-            pdf.rect(margin, margin, width - 2 * margin, height - 2 * margin)
+            pdf.rect(margin, margin, main_right - margin, height - 2 * margin)
 
             project_x = margin + 2 * mm
             project_y = top - 12 * mm
             pdf.setFillColor(black)
             project_text = f"Project : {article['projet']}"
-            draw_fitted_field(project_text, project_x, project_y, 24, 120 * mm)
+            draw_fitted_field(project_text, project_x, project_y, 22, main_right - project_x - 50 * mm)
 
             if duplicate:
                 chip_width = 36 * mm
                 chip_height = 14 * mm
-                chip_x = width - margin - chip_width - 2 * mm
+                chip_x = main_right - chip_width - 2 * mm
                 chip_y = top - (15 if printed_at else 28) * mm
                 pdf.setFillColor(brand_blue)
                 pdf.roundRect(chip_x, chip_y, chip_width, chip_height, 3 * mm, fill=1, stroke=0)
@@ -1179,35 +1253,29 @@ def build_label_pdf(
             field_y = top - 18 * mm
             field_step = 12 * mm
             pdf.setFillColor(black)
-            full_field_width = width - 2 * margin - 4 * mm
-            details_x = width - margin - 63 * mm
-            left_field_width = details_x - field_x - 3 * mm if printed_at else full_field_width
+            full_field_width = main_right - field_x - 2 * mm
+            details_x = main_right - 48 * mm
+            left_field_width = details_x - field_x - 3 * mm if printed_at or duplicate else full_field_width
             coiffe_y = field_y - 2 * field_step
             draw_fitted_field(f"Version : {article.get('version', '')}", field_x, field_y, 22, left_field_width)
             draw_fitted_field(f"Reference : {article['reference']}", field_x, field_y - field_step, 22, left_field_width)
             draw_fitted_field(f"Coiffe : {article.get('coiffe', '')}", field_x, coiffe_y, 20, left_field_width)
             if printed_at:
-                draw_print_details(details_x, top - (22 if duplicate else 15) * mm, 61 * mm)
+                draw_print_details(details_x, top - (22 if duplicate else 15) * mm, 46 * mm)
             pdf.setFillColor(black)
 
             designation_text = f"Designation : {article.get('designation', '')}"
             designation_y = field_y - 3 * field_step
-            designation_size = 16
-            while pdf.stringWidth(designation_text, "Helvetica-Bold", designation_size) > width - 2 * margin - 4 * mm:
-                designation_size -= 0.5
-                if designation_size <= 10:
-                    break
-            pdf.setFont("Helvetica-Bold", designation_size)
-            pdf.drawString(field_x, designation_y, designation_text)
+            draw_fitted_field(designation_text, field_x, designation_y, 16, full_field_width)
             pdf.setStrokeColor(brand_blue)
             pdf.setLineWidth(1)
-            pdf.line(field_x, designation_y - 3 * mm, width - margin - 2 * mm, designation_y - 3 * mm)
+            pdf.line(field_x, designation_y - 3 * mm, main_right - 2 * mm, designation_y - 3 * mm)
 
             bottom_zone_x = margin + 2 * mm
-            bottom_zone_width = (width - 2 * margin - 4 * mm) / 2
+            bottom_zone_width = (full_field_width - 2 * mm) / 2
             bottom_zone_gap = 2 * mm
             quantity_zone_x = bottom_zone_x + bottom_zone_width + bottom_zone_gap
-            quantity_zone_width = width - margin - 2 * mm - quantity_zone_x
+            quantity_zone_width = main_right - 2 * mm - quantity_zone_x
 
             if chariot is not None:
                 chariot_center = bottom_zone_x + bottom_zone_width / 2
@@ -1218,9 +1286,9 @@ def build_label_pdf(
                     bottom_zone_width - 6 * mm, centered=True,
                 )
 
-            stamp_width = 72 * mm
+            stamp_width = min(62 * mm, quantity_zone_width)
             stamp_height = 27 * mm
-            stamp_x = width - margin - 5 * mm - stamp_width
+            stamp_x = quantity_zone_x + (quantity_zone_width - stamp_width) / 2
             stamp_y = bottom_top + 2 * mm
             pdf.setStrokeColor(black)
             pdf.setLineWidth(1.3)
@@ -1247,13 +1315,7 @@ def build_label_pdf(
                 "Quantite",
             )
 
-            barcode_bar_width = 0.34
-            barcode = code128.Code128(unique_id, barWidth=barcode_bar_width * mm, barHeight=19 * mm)
-            while barcode.width > bottom_zone_width - 6 * mm and barcode_bar_width > 0.08:
-                barcode_bar_width -= 0.02
-                barcode = code128.Code128(unique_id, barWidth=barcode_bar_width * mm, barHeight=19 * mm)
-                if barcode_bar_width <= 0.08:
-                    break
+            barcode = fitted_barcode(unique_id, bottom_zone_width - 6 * mm, 19 * mm)
             barcode_x = bottom_zone_x + (bottom_zone_width - barcode.width) / 2
             barcode_y = bottom_y + 10 * mm
             barcode.drawOn(pdf, barcode_x, barcode_y)
@@ -1277,6 +1339,7 @@ def build_label_pdf(
                 bottom_y + bottom_height / 2 - 5 * mm,
                 quantity_text,
             )
+            draw_label_stub(stub_left, printable_right, top, bottom_y, quantity, unique_id)
             continue
 
         margin = 8 * mm

@@ -170,8 +170,9 @@ class PrintingTests(unittest.TestCase):
         self.assertEqual(response.mimetype, "application/pdf")
         self.assert_a5(response.data, 2)
         content = pdf_content(response.data)
-        for text in (b"001234567890123456", b"Tampon de validation", b"APERCU-00000000"):
-            self.assertEqual(content.count(text), 2)
+        self.assertEqual(content.count(b"Tampon de validation"), 2)
+        self.assertEqual(content.count(b"001234567890123456"), 4)
+        self.assertEqual(content.count(b"APERCU-00000000"), 4)
         self.assertTrue(all(call.args[0].lstrip().startswith("SELECT") for call in cursor.execute.call_args_list))
         printer.assert_not_called()
 
@@ -351,7 +352,12 @@ class PrintingTests(unittest.TestCase):
             return original_text(pdf, x, y, text, *args, **kwargs)
 
         def draw_barcode(barcode, pdf, x, y, *args, **kwargs):
-            barcode_bounds.append((x, y, x + barcode.width, y + barcode.height))
+            first = pdf.absolutePosition(x, y)
+            opposite = pdf.absolutePosition(x + barcode.width, y + barcode.height)
+            barcode_bounds.append((
+                min(first[0], opposite[0]), min(first[1], opposite[1]),
+                max(first[0], opposite[0]), max(first[1], opposite[1]),
+            ))
             return original_barcode(barcode, pdf, x, y, *args, **kwargs)
 
         article = {
@@ -362,8 +368,11 @@ class PrintingTests(unittest.TestCase):
         }
         with patch.object(canvas.Canvas, "drawString", draw_text), patch.object(
             code128.Code128, "drawOn", draw_barcode,
-        ):
+        ), patch.object(application, "createBarcodeDrawing", wraps=application.createBarcodeDrawing) as qr:
             document = application.build_label_pdf(article, [20], ["TC-123456ABCDEF"], duplicate=True)
+        qr.assert_called_once()
+        self.assertEqual(qr.call_args.args, ("QR",))
+        self.assertEqual(qr.call_args.kwargs["value"], "TC-123456ABCDEF")
         self.assert_a5(document, 1)
         self.assertIn(b"DUPLICATA", pdf_content(document))
         content = pdf_content(document)
@@ -372,23 +381,28 @@ class PrintingTests(unittest.TestCase):
         self.assertNotIn(b"SAGE", content)
         self.assertNotIn(b"AUTOMOTIVE", content)
         self.assertTrue(text_bounds)
-        self.assertEqual(len(barcode_bounds), 1)
+        self.assertEqual(len(barcode_bounds), 2)
         for left, bottom, right in text_bounds:
             self.assertGreaterEqual(left, 8 * mm - 0.01)
             self.assertLessEqual(right, 202 * mm + 0.01)
             self.assertGreater(bottom, 8 * mm)
             self.assertLess(bottom, 202 * mm)
-        for left, bottom, right, top in barcode_bounds:
-            self.assertGreaterEqual(left, 8 * mm)
-            self.assertLessEqual(right, 140 * mm)
-            self.assertGreaterEqual(bottom, 8 * mm)
-            self.assertLess(top, 76 * mm)
+        left, bottom, right, top = barcode_bounds[0]
+        self.assertGreaterEqual(left, 8 * mm)
+        self.assertLessEqual(right, 80 * mm)
+        self.assertGreaterEqual(bottom, 8 * mm)
+        self.assertLess(top, 76 * mm)
+        stub_left, stub_bottom, stub_right, stub_top = barcode_bounds[1]
+        self.assertGreater(stub_left, 157 * mm)
+        self.assertLess(stub_right, 202 * mm)
+        self.assertGreaterEqual(stub_bottom, 16 * mm - 0.01)
+        self.assertLessEqual(stub_top, 86 * mm + 0.01)
+        self.assertGreater(stub_top - stub_bottom, 60 * mm)
+        self.assertGreater(stub_top - stub_bottom, stub_right - stub_left)
         quantity_positions = [y for text, y in pdf_text_positions if text.startswith("Quantite")]
         if quantity_positions and barcode_bounds:
             quantity_y = max(quantity_positions)
-            barcode_bottom = min(bottom for left, bottom, right, top in barcode_bounds)
-            barcode_top = max(top for left, bottom, right, top in barcode_bounds)
-            self.assertGreater(quantity_y, barcode_top)
+            self.assertGreater(quantity_y, top)
         field_positions = [
             y for text, y in pdf_text_positions
             if text.startswith(("Projet :", "Version :", "Reference :", "Coiffe :", "Designation :"))
