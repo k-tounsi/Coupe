@@ -14,7 +14,7 @@
     <link rel="icon" type="image/png" href="/sage-favicon.png" />
     <link rel="apple-touch-icon" href="/sage-favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=impression-a5" />
+    <link rel="stylesheet" href="/styles.css?v=controle-emplacements" />
   </head>
   <body>
     <main id="login-screen" class="login-screen">
@@ -83,6 +83,7 @@
           <button class="nav-button nav-subitem" data-section="detail">Détail</button>
           <button class="nav-button" data-section="print">Impression</button>
           <button class="nav-button" data-section="scan">Stock douchette</button>
+          <button class="nav-button admin-only" data-section="locations" hidden>Emplacements</button>
           <button class="nav-button admin-only" data-section="admin" hidden>Administration</button>
           <button class="nav-button" data-section="ecopacks">Invenataire Coupe</button>
         </nav>
@@ -298,6 +299,13 @@
                       <button id="open-camera-scan" type="button" aria-label="Lire avec la caméra">▣</button>
                     </div>
                   </label>
+                  <div id="scan-location-step" hidden>
+                    <label for="scan-location-input">Emplacement</label>
+                    <input id="scan-location-input" name="emplacement" type="text" maxlength="120"
+                           autocomplete="off" spellcheck="false" placeholder="Ex. B12"
+                           aria-describedby="scan-feedback" disabled />
+                    <button id="scan-location-cancel" type="button" class="secondary">Annuler l’entrée</button>
+                  </div>
                   <div class="scan-mode-display">
                     <span>Mode opérationnel</span>
                     <strong id="scan-mode-label">Entrée magasin</strong>
@@ -340,6 +348,7 @@
                       <tr><th>Référence</th><td>—</td></tr>
                       <tr><th>Coiffe</th><td>—</td></tr>
                       <tr><th>Quantité</th><td>—</td></tr>
+                      <tr><th>Emplacement</th><td>—</td></tr>
                       <tr><th>Statut</th><td><span class="processing-status-badge en-cours">En attente</span></td></tr>
                       <tr class="scan-result-id"><th>ID unique</th><td>—</td></tr>
                     </tbody>
@@ -578,6 +587,50 @@
               </div>
             </article>
           </div>
+        </section>
+
+        <section id="locations-section" class="module-section" aria-label="Emplacements de stock" hidden>
+          <button type="button" class="secondary locations-back" data-open-section="dashboard">← Tableau de bord</button>
+          <div id="locations-summary" class="locations-summary" aria-label="Occupation des emplacements">
+            <article><span>Emplacements du plan</span><strong id="location-total-count">520</strong></article>
+            <article class="locations-free"><span>Libres</span><strong id="location-free-count">—</strong></article>
+            <article class="locations-occupied"><span>Occupés</span><strong id="location-occupied-count">—</strong></article>
+          </div>
+          <article class="locations-panel">
+            <div class="locations-toolbar">
+              <label>Rechercher
+                <input id="location-search" type="search" autocomplete="off" placeholder="Emplacement, chariot, référence…" />
+              </label>
+              <label>État
+                <select id="location-filter">
+                  <option value="">Tous</option>
+                  <option value="free">Libres</option>
+                  <option value="occupied">Occupés</option>
+                </select>
+              </label>
+              <button id="location-refresh" class="secondary" type="button">Actualiser</button>
+            </div>
+            <form id="location-dimensions" class="locations-toolbar">
+              <label>Nombre de colonnes (A–Z)<input id="location-column-count" type="number" inputmode="numeric" min="1" max="26" step="1" required value="26" /></label>
+              <label>Nombre de lignes<input id="location-row-count" type="number" inputmode="numeric" min="1" step="1" required value="20" /></label>
+              <button type="submit">Appliquer</button>
+              <button id="location-reset-size" class="secondary" type="button" hidden>Rétablir 26 × 20</button>
+            </form>
+            <p id="location-feedback" class="locations-feedback" role="status">Chargement des emplacements…</p>
+            <nav id="location-pagination" class="location-pagination" aria-label="Navigation dans le plan" hidden>
+              <button type="button" class="secondary" data-location-axis="row" data-direction="-1">Lignes précédentes</button>
+              <button type="button" class="secondary" data-location-axis="row" data-direction="1">Lignes suivantes</button>
+              <span id="location-range"></span>
+            </nav>
+            <div id="location-grid-wrap" class="locations-grid-wrap" tabindex="0" role="region" aria-label="Grille de A à Z, lignes 1 à 20" hidden>
+              <table id="location-grid" class="locations-grid" aria-label="Plan des emplacements"></table>
+            </div>
+            <p id="location-unassigned" class="locations-note" hidden></p>
+            <section id="location-outside" class="locations-outside" hidden>
+              <h2>Emplacements hors grille</h2>
+              <div id="location-outside-list"></div>
+            </section>
+          </article>
         </section>
 
         <section id="admin-section" class="module-section" hidden>
@@ -921,6 +974,34 @@
       </main>
     </div>
 
+    <dialog id="location-detail-dialog" class="stock-cell-dialog" aria-labelledby="location-detail-title" aria-describedby="location-detail-context">
+      <header class="stock-cell-heading">
+        <div>
+          <h2 id="location-detail-title">Emplacement</h2>
+          <p id="location-detail-context"></p>
+        </div>
+        <form method="dialog"><button type="submit" class="secondary" autofocus>Fermer</button></form>
+      </header>
+      <p id="location-detail-summary" class="stock-detail-summary" role="status"></p>
+      <div id="location-detail-table" class="table-wrap stock-detail-table" hidden tabindex="0" role="region" aria-label="Étiquettes de l’emplacement">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">N° de chariot</th>
+              <th scope="col">Emplacement</th>
+              <th scope="col">Étiquette</th>
+              <th scope="col">Référence</th>
+              <th scope="col">Pièces</th>
+              <th scope="col">Entrée en stock</th>
+              <th scope="col">Impression</th>
+              <th scope="col">Observation</th>
+            </tr>
+          </thead>
+          <tbody id="location-detail-body"></tbody>
+        </table>
+      </div>
+    </dialog>
+
     <dialog id="stock-cell-dialog" class="stock-cell-dialog" aria-labelledby="stock-cell-title" aria-describedby="stock-cell-context">
       <header class="stock-cell-heading">
         <div>
@@ -931,12 +1012,13 @@
           <button type="submit" class="secondary" autofocus>Fermer</button>
         </form>
       </header>
-      <p id="stock-cell-summary" role="status"></p>
-      <div id="stock-cell-table" class="table-wrap" hidden tabindex="0" role="region" aria-label="Étiquettes en stock">
+      <p id="stock-cell-summary" class="stock-detail-summary" role="status"></p>
+      <div id="stock-cell-table" class="table-wrap stock-detail-table" hidden tabindex="0" role="region" aria-label="Étiquettes en stock">
         <table>
           <thead>
             <tr>
               <th scope="col">N° de chariot</th>
+              <th scope="col">Emplacement</th>
               <th scope="col">Étiquette</th>
               <th scope="col">Référence</th>
               <th scope="col">Pièces</th>
@@ -1061,6 +1143,6 @@
     </dialog>
 
     <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
-    <script src="/app.js?v=reimpression-session"></script>
+    <script src="/app.js?v=controle-emplacements"></script>
   </body>
 </html>

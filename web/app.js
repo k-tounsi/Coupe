@@ -8,8 +8,8 @@ let currentUser = null;
 let printerModelName = "Kyocera 1060";
 let scanMode = "ENTREE";
 let selectedDashboardLine = "";
-let dashboardTimer = null;
-let dashboardEventsController = null;
+let stockRefreshTimer = null;
+let stockEventsController = null;
 let dashboardSource = null;
 let dashboardRequestId = 0;
 let idleTimer = null;
@@ -19,7 +19,21 @@ let detailPage = 1;
 const DETAIL_PAGE_SIZE = 8;
 const IDLE_DELAY = 5000;
 const SESSION_PRINTER_KEY = "tc_session_printer_id";
+const STOCK_LOCATION_FORMAT_ERROR = "Emplacement invalide. Utilisez une lettre de A à Z suivie d’un numéro de ligne positif, par exemple B12.";
 const IDLE_FILTER_EVENTS = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
+const sectionRoutes = {
+  dashboard: "/",
+  detail: "/detail",
+  print: "/impression",
+  scan: "/stock-douchette",
+  ecopacks: "/inventaire-ecopacks",
+  locations: "/emplacements",
+  admin: "/administration",
+};
+
+function sectionFromPath() {
+  return Object.keys(sectionRoutes).find((section) => sectionRoutes[section] === window.location.pathname) || "dashboard";
+}
 
 async function api(path, options = {}) {
   const headers = { ...options.headers };
@@ -55,20 +69,14 @@ function setSection(section) {
     section = "print";
   } else if (currentUser?.role === "Operateur_Coupe") {
     if (!["print", "scan"].includes(section)) section = "scan";
+  } else if (section === "locations" && currentUser?.role !== "Administrateur") {
+    section = "dashboard";
   }
   stopIdleTimer();
   document.body.classList.remove("dashboard-idle");
   document.body.classList.remove("dashboard-menu-open");
-  const routes = {
-    dashboard: "/",
-    detail: "/detail",
-    print: "/impression",
-    scan: "/stock-douchette",
-    ecopacks: "/inventaire-ecopacks",
-    admin: "/administration",
-  };
-  if (routes[section] && window.location.pathname !== routes[section]) {
-    window.history.pushState({ section }, "", routes[section]);
+  if (sectionRoutes[section] && window.location.pathname !== sectionRoutes[section]) {
+    window.history.pushState({ section }, "", sectionRoutes[section]);
   }
   document.body.classList.toggle("dashboard-immersive", section === "dashboard");
   document.body.classList.toggle("dashboard-fullscreen", section === "dashboard" && Boolean(document.fullscreenElement));
@@ -84,6 +92,7 @@ function setSection(section) {
     print: "Impression d'étiquettes",
     scan: "Stock par douchette",
     ecopacks: "Invenataire Coupe",
+    locations: "Emplacements",
     admin: "Administration",
   };
   document.querySelector("#page-title").textContent = titles[section];
@@ -93,17 +102,24 @@ function setSection(section) {
     dashboardFilters.coiffe = "";
     dashboardFilters.reference = "";
     loadDashboard();
-    startDashboardRefresh();
+    startStockRefresh(() => loadDashboard(selectedDashboardLine));
     startIdleTimer();
+  } else if (section === "locations") {
+    restoreLocationDimensions();
+    renderLocations();
+    loadLocations();
+    startStockRefresh(loadLocations);
   } else {
-    stopDashboardRefresh();
+    stopStockRefresh();
   }
   if (section === "detail") loadDashboard(selectedDashboardLine);
   if (section === "print") loadPrintSection();
   if (section === "admin") loadAdmin();
   if (section === "scan") {
-    document.querySelector("#scan-input").focus();
+    activeStockScanInput().focus();
     loadScanHistory();
+  } else {
+    cancelPendingStockEntry();
   }
   if (section === "ecopacks") {
     loadEcopackHistory();
@@ -187,12 +203,6 @@ async function initializeApp() {
 
   document.querySelector("#user-name").textContent = currentUser.nom;
   document.querySelector("#user-role").textContent = currentUser.role;
-  const adminButton = document.querySelector(".admin-only");
-  if (currentUser.role === "Administrateur") {
-    adminButton.hidden = false;
-  } else {
-    adminButton.hidden = true;
-  }
   const staffRole = ["Operateur_Coupe", "Magasinier"].includes(currentUser.role);
   document.body.classList.toggle("staff-mobile-menu", staffRole);
   document.body.classList.toggle("magasinier-mobile-menu", currentUser.role === "Magasinier");
@@ -203,7 +213,7 @@ async function initializeApp() {
     } else if (currentUser.role === "Operateur_Coupe") {
       allowed = button.dataset.section === "print" || button.dataset.section === "scan";
     } else {
-      allowed = true;
+      allowed = !button.classList.contains("admin-only") || currentUser.role === "Administrateur";
     }
     button.hidden = !allowed;
   });
@@ -217,23 +227,14 @@ async function initializeApp() {
   pendingDashboardFilters = readSavedDashboardFilters();
   applySavedDashboardFilters();
   stopIdleTimer();
-  const initialSection = window.location.pathname === "/inventaire-ecopacks"
-    ? "ecopacks"
-    : window.location.pathname === "/stock-douchette"
-      ? "scan"
-      : window.location.pathname === "/impression"
-        ? "print"
-        : window.location.pathname === "/detail"
-          ? "detail"
-          : window.location.pathname === "/administration"
-            ? "admin"
-            : "dashboard";
-  setSection(initialSection);
+  setSection(sectionFromPath());
 }
 
 function logout() {
   stopIdleTimer();
-  stopDashboardRefresh();
+  cancelPendingStockEntry();
+  stopStockRefresh();
+  clearLocations();
   dashboardRequestId++;
   localStorage.setItem(SESSION_PRINTER_KEY, "");
   sessionStorage.removeItem(SESSION_PRINTER_KEY);
@@ -674,6 +675,43 @@ function renderStockDashboard() {
   fitDashboardTable();
 }
 
+function stockCellAssignment(row, field) {
+  if (row[field] != null) return escapeHtml(row[field]);
+  if (currentUser?.role !== "Administrateur") return "Non renseigné";
+  const cart = field === "numero_chariot";
+  const label = cart ? "Numéro de chariot" : "Emplacement";
+  return `<form class="stock-cell-cart-form" data-stock-field="${field}" data-label-id="${escapeHtml(row.id_unique)}">
+    <input name="value" type="text" autocomplete="off" spellcheck="false" required
+      ${cart ? 'inputmode="numeric" pattern="[0-9]+" maxlength="18"' : 'maxlength="120"'}
+      aria-label="${label} pour ${escapeHtml(row.id_unique)}" placeholder="${cart ? "Non renseigné" : "Scanner l’emplacement"}" />
+    <button type="submit" class="secondary">Enregistrer</button>
+    <small role="status"></small>
+  </form>`;
+}
+
+function stockDetailSummary(rows) {
+  const pieces = rows.reduce((sum, row) => sum + row.quantite, 0);
+  return `${pieces.toLocaleString("fr-FR")} pièce${pieces === 1 ? "" : "s"} · ${rows.length.toLocaleString("fr-FR")} étiquette${rows.length === 1 ? "" : "s"}`;
+}
+
+function renderStockDetailRows(rows, { editable = false } = {}) {
+  const fieldValue = (row, field) => editable ? stockCellAssignment(row, field) : escapeHtml(row[field] ?? "Non renseigné");
+  return rows.map((row) => `
+    <tr>
+      <th scope="row">${fieldValue(row, "numero_chariot")}</th>
+      <td>${fieldValue(row, "emplacement")}</td>
+      <td>${escapeHtml(row.id_unique)}</td>
+      <td><strong>${escapeHtml(row.reference)}</strong>
+        <small>${[row.projet, row.ligne].filter(Boolean).map(escapeHtml).join(" · ")}</small>
+        ${row.designation ? `<small>${escapeHtml(row.designation)}</small>` : ""}</td>
+      <td>${row.quantite.toLocaleString("fr-FR")}</td>
+      <td>${formatDateTime(row.date_entree) || "—"}<small>${escapeHtml(row.operateur_entree || "")}</small></td>
+      <td>${formatDateTime(row.date_impression) || "—"}<small>${escapeHtml(row.operateur_impression || "")}</small></td>
+      <td>${escapeHtml(row.description_statut || "—")}</td>
+    </tr>
+  `).join("");
+}
+
 document.querySelector(".stock-board-table").addEventListener("click", async (event) => {
   const button = event.target.closest("[data-stock-status]");
   if (!button) return;
@@ -718,28 +756,8 @@ document.querySelector(".stock-board-table").addEventListener("click", async (ev
       summary.textContent = "Aucune étiquette en stock pour cette sélection.";
       return;
     }
-    const pieces = rows.reduce((total, row) => total + row.quantite, 0);
-    summary.textContent = `${pieces.toLocaleString("fr-FR")} pièces · ${rows.length.toLocaleString("fr-FR")} étiquette(s)`;
-    labels.innerHTML = rows.map((row) => `
-      <tr>
-        <th scope="row">${row.numero_chariot != null
-          ? escapeHtml(row.numero_chariot)
-          : currentUser?.role === "Administrateur"
-            ? `<form class="stock-cell-cart-form" data-label-id="${escapeHtml(row.id_unique)}">
-                <input name="chariot" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="18" required
-                  aria-label="Numéro de chariot pour ${escapeHtml(row.id_unique)}" placeholder="Non renseigné" />
-                <button type="submit" class="secondary">Enregistrer</button>
-              </form>`
-            : "Non renseigné"}</th>
-        <td>${escapeHtml(row.id_unique)}</td>
-        <td><strong>${escapeHtml(row.reference)}</strong><small>${escapeHtml(row.projet)} · ${escapeHtml(row.ligne)}</small>
-          ${row.designation ? `<small>${escapeHtml(row.designation)}</small>` : ""}</td>
-        <td>${row.quantite.toLocaleString("fr-FR")}</td>
-        <td>${formatDateTime(row.date_entree) || "—"}<small>${escapeHtml(row.operateur_entree || "")}</small></td>
-        <td>${formatDateTime(row.date_impression) || "—"}<small>${escapeHtml(row.operateur_impression || "")}</small></td>
-        <td>${escapeHtml(row.description_statut || "—")}</td>
-      </tr>
-    `).join("");
+    summary.textContent = stockDetailSummary(rows);
+    labels.innerHTML = renderStockDetailRows(rows, { editable: true });
     table.hidden = false;
   } catch (error) {
     if (!controller.signal.aborted && dialog.open) summary.textContent = `Chargement impossible. ${error.message}`;
@@ -750,27 +768,48 @@ document.querySelector("#stock-cell-labels").addEventListener("submit", async (e
   const form = event.target.closest(".stock-cell-cart-form");
   if (!form) return;
   event.preventDefault();
-  const input = form.elements.chariot;
+  const input = form.elements.value;
   const button = form.querySelector('button[type="submit"]');
+  const feedback = form.querySelector('[role="status"]');
   if (button.disabled) return;
+  const field = form.dataset.stockField;
+  const cart = field === "numero_chariot";
+  feedback.textContent = "";
+  input.removeAttribute("aria-invalid");
+  if (!cart && !locationPosition(input.value)) {
+    feedback.textContent = STOCK_LOCATION_FORMAT_ERROR;
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    input.select();
+    return;
+  }
   button.disabled = true;
   input.readOnly = true;
   try {
-    const result = await api(`/api/admin/labels/${encodeURIComponent(form.dataset.labelId)}/cart`, {
+    const result = await api(`/api/admin/labels/${encodeURIComponent(form.dataset.labelId)}/${cart ? "cart" : "location"}`, {
       method: "PATCH",
-      body: JSON.stringify({ chariot: input.value }),
+      body: JSON.stringify({ [cart ? "chariot" : "emplacement"]: input.value }),
     });
-    const cell = form.closest("th");
-    cell.textContent = result.numero_chariot;
+    const cell = form.closest("th, td");
+    cell.textContent = result[field];
     cell.tabIndex = -1;
     cell.focus({ preventScroll: true });
-    showToast("Numéro de chariot enregistré.");
   } catch (error) {
-    showToast(error.message);
+    feedback.textContent = error.message;
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    input.select();
   } finally {
     button.disabled = false;
     input.readOnly = false;
   }
+});
+
+document.querySelector("#stock-cell-labels").addEventListener("keydown", (event) => {
+  const input = event.target.closest('form[data-stock-field="emplacement"] input');
+  if (!input || event.key !== "Tab" || event.shiftKey || !input.value.trim() || input.readOnly) return;
+  event.preventDefault();
+  input.form.requestSubmit();
 });
 
 document.querySelector("#dashboard-project-buttons").addEventListener("click", (event) => {
@@ -828,21 +867,21 @@ function fitDashboardTable() {
 
 window.addEventListener("resize", fitDashboardTable);
 
-function startDashboardRefresh() {
-  stopDashboardRefresh();
-  dashboardTimer = window.setInterval(() => loadDashboard(selectedDashboardLine), 30000);
-  dashboardEventsController = new AbortController();
-  listenForDashboardChanges(dashboardEventsController.signal);
+function startStockRefresh(refresh) {
+  stopStockRefresh();
+  stockRefreshTimer = window.setInterval(refresh, 30000);
+  stockEventsController = new AbortController();
+  listenForStockChanges(stockEventsController.signal, refresh);
 }
 
-function stopDashboardRefresh() {
-  if (dashboardTimer) window.clearInterval(dashboardTimer);
-  dashboardTimer = null;
-  dashboardEventsController?.abort();
-  dashboardEventsController = null;
+function stopStockRefresh() {
+  if (stockRefreshTimer) window.clearInterval(stockRefreshTimer);
+  stockRefreshTimer = null;
+  stockEventsController?.abort();
+  stockEventsController = null;
 }
 
-async function listenForDashboardChanges(signal) {
+async function listenForStockChanges(signal, refresh) {
   while (!signal.aborted) {
     try {
       const response = await fetch("/api/dashboard/events", {
@@ -861,7 +900,7 @@ async function listenForDashboardChanges(signal) {
           if (done || signal.aborted) break;
           const frames = (pending + decoder.decode(value, { stream: true })).split("\n\n");
           pending = frames.pop();
-          if (frames.includes("data: stock")) loadDashboard(selectedDashboardLine);
+          if (frames.includes("data: stock")) refresh();
         }
       } finally {
         reader.releaseLock();
@@ -872,6 +911,269 @@ async function listenForDashboardChanges(signal) {
     if (!signal.aborted) await new Promise((resolve) => window.setTimeout(resolve, 3000));
   }
 }
+
+const locationPageSize = { columns: 26, rows: 20 };
+let locationDimensions = { ...locationPageSize };
+let locationRowOffset = 0;
+const locationsSection = document.querySelector("#locations-section");
+const locationGrid = document.querySelector("#location-grid");
+const locationGridWrap = document.querySelector("#location-grid-wrap");
+const locationSearch = document.querySelector("#location-search");
+const locationFilter = document.querySelector("#location-filter");
+const locationColumnCount = document.querySelector("#location-column-count");
+const locationRowCount = document.querySelector("#location-row-count");
+const locationResetSize = document.querySelector("#location-reset-size");
+const locationPagination = document.querySelector("#location-pagination");
+const locationFeedback = document.querySelector("#location-feedback");
+const locationOutside = document.querySelector("#location-outside");
+const locationDialog = document.querySelector("#location-detail-dialog");
+let occupiedLocations = new Map();
+let activeLocation = null;
+let locationsAvailable = false;
+let locationsError = "";
+let locationsRequestId = 0;
+
+function locationDimensionsKey() {
+  return `tc_location_dimensions_${currentUser.id}`;
+}
+
+function restoreLocationDimensions() {
+  let saved;
+  try {
+    saved = JSON.parse(localStorage.getItem(locationDimensionsKey()) || "{}");
+  } catch {
+    saved = {};
+  }
+  const columns = Number(saved?.columns);
+  const rows = Number(saved?.rows);
+  locationDimensions = {
+    columns: Number.isSafeInteger(columns) && columns > 0 ? Math.min(columns, locationPageSize.columns) : locationPageSize.columns,
+    rows: Number.isSafeInteger(rows) && rows > 0 ? rows : locationPageSize.rows,
+  };
+  locationColumnCount.value = locationDimensions.columns;
+  locationRowCount.value = locationDimensions.rows;
+  locationRowOffset = 0;
+}
+
+function saveLocationDimensions() {
+  for (const input of [locationColumnCount, locationRowCount]) {
+    const value = Number(input.value);
+    if (!Number.isSafeInteger(value) || value < 1 || (input === locationColumnCount && value > 26)) {
+      input.setCustomValidity(input === locationColumnCount
+        ? "Saisissez un nombre de colonnes de 1 à 26."
+        : "Saisissez un nombre entier positif.");
+      input.reportValidity();
+      return;
+    }
+  }
+  locationDimensions = { columns: Number(locationColumnCount.value), rows: Number(locationRowCount.value) };
+  locationRowOffset = 0;
+  localStorage.setItem(locationDimensionsKey(), JSON.stringify(locationDimensions));
+  renderLocations();
+}
+
+function locationPosition(value) {
+  const code = value.trim().toUpperCase();
+  const match = code.length <= 120 ? /^([A-Z])[ -]?([0-9]+)$/.exec(code) : null;
+  if (!match) return null;
+  const row = Number(match[2]);
+  if (!Number.isSafeInteger(row) || row < 1) return null;
+  return { row, column: match[1].charCodeAt(0) - 64, key: match[1] + row };
+}
+
+function locationInPlan(position) {
+  return position && position.row <= locationDimensions.rows && position.column <= locationDimensions.columns;
+}
+
+function locationMatchesSearch(key, stock, query, queryKey) {
+  return !query || key === queryKey || key.toUpperCase().includes(query) ||
+    stock.some((row) => [row.emplacement, row.numero_chariot, row.reference, row.id_unique, row.projet]
+      .some((value) => String(value ?? "").toUpperCase().includes(query)));
+}
+
+async function loadLocations() {
+  if (locationsSection.hidden || currentUser?.role !== "Administrateur") return;
+  const requestId = ++locationsRequestId;
+  const user = currentUser;
+  try {
+    const result = await api("/api/admin/locations", { cache: "no-store" });
+    if (locationsSection.hidden || requestId !== locationsRequestId || currentUser !== user) return;
+    occupiedLocations = new Map();
+    for (const row of result.occupied) {
+      const key = locationPosition(row.emplacement)?.key ?? row.emplacement;
+      if (!occupiedLocations.has(key)) occupiedLocations.set(key, []);
+      occupiedLocations.get(key).push(row);
+    }
+    const unassigned = document.querySelector("#location-unassigned");
+    unassigned.textContent = `${result.unassigned} étiquette(s) en stock sans emplacement renseigné.`;
+    unassigned.hidden = !result.unassigned;
+    locationsAvailable = true;
+    locationsError = "";
+    renderLocations();
+    if (locationDialog.open) renderLocationDetail();
+  } catch (error) {
+    if (locationsSection.hidden || requestId !== locationsRequestId || currentUser !== user) return;
+    locationsError = `Actualisation impossible. ${error.message}`;
+    renderLocations();
+  }
+}
+
+function renderLocations() {
+  const rowCount = Math.min(locationPageSize.rows, locationDimensions.rows - locationRowOffset);
+  const columns = Array.from({ length: locationDimensions.columns }, (_, index) => String.fromCharCode(65 + index));
+  const rows = Array.from({ length: rowCount }, (_, index) => locationRowOffset + index + 1);
+  const total = BigInt(locationDimensions.columns) * BigInt(locationDimensions.rows);
+  document.querySelector("#location-total-count").textContent = total.toLocaleString("fr-FR");
+  locationResetSize.hidden = locationDimensions.columns === locationPageSize.columns && locationDimensions.rows === locationPageSize.rows;
+  locationFeedback.textContent = locationsError || "Chargement des emplacements…";
+  if (!locationsAvailable) return;
+  const query = locationSearch.value.trim().toUpperCase();
+  const queryKey = locationPosition(query)?.key;
+  const filter = locationFilter.value;
+  const focusedKey = document.activeElement?.dataset?.locationKey;
+  let matchCount = 0;
+
+  function renderLocationButton(key, stock) {
+    const occupied = stock.length > 0;
+    const state = occupied ? "occupied" : "free";
+    const label = occupied ? "Occupé" : "Libre";
+    const matches = (!filter || filter === state) && locationMatchesSearch(key, stock, query, queryKey);
+    if (matches) matchCount++;
+    return `<button type="button" class="location-slot is-${state}${matches ? "" : " is-muted"}"
+      data-location-key="${escapeHtml(key)}" aria-haspopup="dialog" aria-label="${escapeHtml(key)}, ${label}"
+      ${matches ? "" : 'tabindex="-1"'}><strong>${escapeHtml(key)}</strong><small>${label}</small></button>`;
+  }
+
+  locationGrid.style.setProperty("--location-columns", columns.length);
+  locationGridWrap.setAttribute("aria-label", `Grille de ${columns.length} colonnes et ${rows.length} lignes`);
+  locationGrid.innerHTML = `
+    <thead><tr><th scope="col">Ligne</th>${columns.map((letter) => `<th scope="col">${letter}</th>`).join("")}</tr></thead>
+    <tbody>${rows.map((index) => `
+      <tr><th scope="row">${index}</th>${columns.map((letter) => {
+        const key = letter + index;
+        const stock = occupiedLocations.get(key) || [];
+        return `<td>${renderLocationButton(key, stock)}</td>`;
+      }).join("")}</tr>
+    `).join("")}</tbody>`;
+  const outside = [...occupiedLocations].filter(([key]) => !locationInPlan(locationPosition(key)));
+  const occupiedCount = occupiedLocations.size - outside.length;
+  document.querySelector("#location-free-count").textContent = (total - BigInt(occupiedCount)).toLocaleString("fr-FR");
+  document.querySelector("#location-occupied-count").textContent = occupiedCount.toLocaleString("fr-FR");
+  document.querySelector("#location-outside-list").innerHTML =
+    outside.map(([key, stock]) => renderLocationButton(key, stock)).join("");
+  locationOutside.hidden = !outside.length;
+  locationGridWrap.hidden = false;
+  locationPagination.hidden = rows.length === locationDimensions.rows;
+  for (const button of locationPagination.querySelectorAll("[data-location-axis]")) {
+    button.disabled = button.dataset.direction === "-1" ? locationRowOffset === 0 : rows.at(-1) >= locationDimensions.rows;
+  }
+  document.querySelector("#location-range").textContent =
+    `Lignes ${rows[0]} à ${rows.at(-1)} sur ${locationDimensions.rows} · Colonnes A à ${columns.at(-1)}`;
+  locationFeedback.textContent = locationsError || (query || filter
+    ? `${matchCount} résultat(s) dans la zone affichée et hors grille.`
+    : "Sélectionnez une case pour voir son détail.");
+  if (focusedKey) focusLocation(focusedKey);
+}
+
+function focusLocation(key) {
+  const button = [...locationsSection.querySelectorAll("[data-location-key]")]
+    .find((item) => item.dataset.locationKey === key);
+  button?.focus({ preventScroll: true });
+}
+
+function renderLocationDetail() {
+  document.querySelector("#location-detail-title").textContent = `Emplacement ${activeLocation}`;
+  const rows = occupiedLocations.get(activeLocation) || [];
+  const contexts = new Set(rows.map((row) => [row.coiffe, row.version, row.projet].filter(Boolean).join(" · ")));
+  const context = contexts.size === 1 ? [...contexts][0] : "";
+  document.querySelector("#location-detail-context").textContent =
+    rows.length ? ["Occupé", context].filter(Boolean).join(" · ") : "Libre";
+  document.querySelector("#location-detail-summary").textContent =
+    rows.length ? stockDetailSummary(rows) : "Aucune étiquette en stock à cet emplacement.";
+  document.querySelector("#location-detail-body").innerHTML = renderStockDetailRows(rows);
+  document.querySelector("#location-detail-table").hidden = !rows.length;
+}
+
+function clearLocations() {
+  locationsRequestId++;
+  occupiedLocations.clear();
+  locationsAvailable = false;
+  locationsError = "";
+  locationDialog.close();
+  locationGrid.replaceChildren();
+  locationGridWrap.hidden = true;
+  locationOutside.hidden = true;
+  document.querySelector("#location-outside-list").replaceChildren();
+  document.querySelector("#location-detail-body").replaceChildren();
+  document.querySelector("#location-unassigned").hidden = true;
+  locationPagination.hidden = true;
+  document.querySelector("#location-free-count").textContent = "—";
+  document.querySelector("#location-occupied-count").textContent = "—";
+  locationSearch.value = "";
+  locationFilter.value = "";
+  locationDimensions = { ...locationPageSize };
+  locationRowOffset = 0;
+  locationColumnCount.value = locationDimensions.columns;
+  locationRowCount.value = locationDimensions.rows;
+  renderLocations();
+}
+
+document.querySelector("#location-refresh").addEventListener("click", loadLocations);
+locationSearch.addEventListener("input", () => {
+  const query = locationSearch.value.trim().toUpperCase();
+  let target = locationPosition(query);
+  if (query && !target && locationFilter.value !== "free") {
+    for (const [key, stock] of occupiedLocations) {
+      const position = locationPosition(key);
+      if (locationInPlan(position) && locationMatchesSearch(key, stock, query)) {
+        target = position;
+        break;
+      }
+    }
+  }
+  if (locationInPlan(target)) {
+    locationRowOffset = Math.floor((target.row - 1) / locationPageSize.rows) * locationPageSize.rows;
+    locationGridWrap.scrollTo(0, 0);
+  }
+  renderLocations();
+  if (locationInPlan(target)) {
+    [...locationGrid.querySelectorAll("[data-location-key]")].find((button) => button.dataset.locationKey === target.key)
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+});
+locationFilter.addEventListener("change", renderLocations);
+document.querySelector("#location-dimensions").addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveLocationDimensions();
+});
+for (const input of [locationColumnCount, locationRowCount]) {
+  input.addEventListener("input", () => input.setCustomValidity(""));
+}
+locationResetSize.addEventListener("click", () => {
+  locationColumnCount.setCustomValidity("");
+  locationRowCount.setCustomValidity("");
+  locationColumnCount.value = locationPageSize.columns;
+  locationRowCount.value = locationPageSize.rows;
+  saveLocationDimensions();
+});
+locationPagination.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-location-axis]");
+  if (!button || button.disabled) return;
+  locationRowOffset += Number(button.dataset.direction) * locationPageSize.rows;
+  locationGridWrap.scrollTo(0, 0);
+  renderLocations();
+});
+locationsSection.addEventListener("click", (event) => {
+  const slot = event.target.closest("[data-location-key]");
+  if (!slot) return;
+  activeLocation = slot.dataset.locationKey;
+  renderLocationDetail();
+  locationDialog.showModal();
+});
+locationDialog.addEventListener("close", () => {
+  if (activeLocation && !locationsSection.hidden && !appShell.hidden) focusLocation(activeLocation);
+  activeLocation = null;
+});
 
 document.querySelector("#export-dashboard-ppt").addEventListener("click", async () => {
   const button = document.querySelector("#export-dashboard-ppt");
@@ -1350,6 +1652,7 @@ async function downloadLabelPdf(response, filename) {
 
 document.querySelectorAll(".mode-button[data-mode]").forEach((button) => {
   button.addEventListener("click", () => {
+    if (scanMode !== button.dataset.mode) cancelPendingStockEntry();
     scanMode = button.dataset.mode;
     document.querySelectorAll(".mode-button[data-mode]").forEach((item) => {
       item.classList.toggle("active", item === button);
@@ -1358,12 +1661,14 @@ document.querySelectorAll(".mode-button[data-mode]").forEach((button) => {
     document.querySelector("#scan-mode-label").textContent =
       scanMode === "ENTREE" ? "Entrée magasin" : "Sortie couture";
     document.querySelector("#scan-entry-status").hidden = scanMode !== "ENTREE";
-    document.querySelector("#scan-input").focus();
+    activeStockScanInput().focus();
   });
 });
 
 const scanForm = document.querySelector("#scan-form");
 const scanInput = document.querySelector("#scan-input");
+const scanLocationStep = document.querySelector("#scan-location-step");
+const scanLocationInput = document.querySelector("#scan-location-input");
 const scanFeedback = document.querySelector("#scan-feedback");
 let scanInProgress = false;
 let scanAutoTimer = null;
@@ -1372,6 +1677,26 @@ const scanCommandCodes = new Set([
   "TCMD-MODIFIER", "TCMD-COMPLET", "TCMD-INCOMPLET", "TCMD-ENCOURS",
   "TCMD-ANNULER", "TCMD-ENTREE", "TCMD-SORTIE",
 ]);
+
+function activeStockScanInput() {
+  return scanLocationStep.hidden ? scanInput : scanLocationInput;
+}
+
+function cancelPendingStockEntry() {
+  if (!scanLocationStep.hidden) scanInput.value = "";
+  scanLocationStep.hidden = true;
+  scanLocationInput.disabled = true;
+  scanLocationInput.value = "";
+  scanLocationInput.removeAttribute("aria-invalid");
+  scanInput.readOnly = false;
+}
+
+document.querySelector("#scan-location-cancel").addEventListener("click", () => {
+  if (scanInProgress) return;
+  cancelPendingStockEntry();
+  setScanFeedback("neutral", "Entrée annulée. Scannez une étiquette.");
+  scanInput.focus();
+});
 
 function isAutomaticScanCode(code) {
   return /^TC-[0-9A-F]{12}$/i.test(code) || scanCommandCodes.has(code.toUpperCase());
@@ -1405,9 +1730,11 @@ function handleScanCommand(rawCode, source) {
     return true;
   }
   if (code === "TCMD-MODIFIER") {
+    cancelPendingStockEntry();
     scanCorrectionMode = true;
     setScanFeedback("neutral", "Modification : scannez l'ID du chariot, puis son nouveau statut.");
   } else if (code === "TCMD-ANNULER" || code === "TCMD-ENTREE" || code === "TCMD-SORTIE") {
+    cancelPendingStockEntry();
     scanCorrectionMode = false;
     pendingHistoryEditCode = "";
     if (code !== "TCMD-ANNULER") {
@@ -1417,12 +1744,12 @@ function handleScanCommand(rawCode, source) {
   } else {
     setScanFeedback("error", "Scannez MODIFIER puis l'ID du chariot avant le nouveau statut.");
   }
-  scanInput.focus();
+  activeStockScanInput().focus();
   return true;
 }
 
 document.querySelector("#scan-entry-status").addEventListener("change", () => {
-  scanInput.focus();
+  activeStockScanInput().focus();
 });
 
 function setScanFeedback(type, message) {
@@ -1432,7 +1759,7 @@ function setScanFeedback(type, message) {
   submitButton.classList.remove("success", "error");
   if (type !== "neutral") submitButton.classList.add(type);
   scanInput.classList.remove("valid", "invalid");
-  if (type !== "neutral") scanInput.classList.add(type === "success" ? "valid" : "invalid");
+  if (type !== "neutral" && scanLocationStep.hidden) scanInput.classList.add(type === "success" ? "valid" : "invalid");
   const visualStatus = document.querySelector(".scanner-status");
   visualStatus.className = `scanner-status ${type}`;
   visualStatus.querySelector("span").textContent = type === "success" ? "✓" : type === "neutral" ? "ⓘ" : "!";
@@ -1441,23 +1768,27 @@ function setScanFeedback(type, message) {
 scanForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   window.clearTimeout(scanAutoTimer);
-  const code = new FormData(scanForm).get("code").trim();
-  if (!code) {
-    scanInput.setAttribute("aria-invalid", "true");
-    setScanFeedback("error", "Scannez ou saisissez un code-barres avant de valider.");
-    scanInput.focus();
+  if (scanInProgress) return;
+  const input = activeStockScanInput();
+  const scanned = input.value.trim();
+  if (!scanned) {
+    input.setAttribute("aria-invalid", "true");
+    setScanFeedback("error", input === scanLocationInput ? "Scannez un emplacement." : "Scannez ou saisissez un code-barres avant de valider.");
+    input.focus();
     return;
   }
 
-  if (handleScanCommand(code, scanInput)) return;
-
-  if (scanInProgress) {
-    setScanFeedback("error", "Un scan est en cours. Attendez son résultat puis validez à nouveau.");
-    scanInput.focus();
+  if (handleScanCommand(scanned, input)) return;
+  const location = input === scanLocationInput ? locationPosition(scanned) : null;
+  if (input === scanLocationInput && !location) {
+    input.setAttribute("aria-invalid", "true");
+    setScanFeedback("error", STOCK_LOCATION_FORMAT_ERROR);
+    input.select();
     return;
   }
-
-  scanInput.removeAttribute("aria-invalid");
+  input.removeAttribute("aria-invalid");
+  const code = scanInput.value.trim();
+  const emplacement = location?.key;
   const mode = scanMode;
   const processingStatus = mode === "ENTREE" ? new FormData(scanForm).get("scanEntryStatus") : null;
   scanInProgress = true;
@@ -1469,7 +1800,7 @@ scanForm.addEventListener("submit", async (event) => {
       await loadScanHistory();
       return;
     }
-    const success = await processStockScan(code, mode, processingStatus);
+    const success = await processStockScan(code, mode, processingStatus, emplacement);
     if (success) {
       if (scanInput.value.trim() === code) scanInput.value = "";
       const selectedStatus = scanForm.querySelector('input[name="scanEntryStatus"]:checked');
@@ -1480,8 +1811,9 @@ scanForm.addEventListener("submit", async (event) => {
   } finally {
     scanInProgress = false;
     if (!entryStatusDialog.open) {
-      scanInput.focus();
-      if (scanInput.value.trim() === code) scanInput.select();
+      const nextInput = activeStockScanInput();
+      nextInput.focus();
+      if (nextInput.value.trim()) nextInput.select();
     }
   }
 });
@@ -1568,14 +1900,26 @@ statusCommandInput.addEventListener("keydown", (event) => {
   }
 });
 
-async function processStockScan(code, mode, processingStatus = null) {
+async function processStockScan(code, mode, processingStatus, emplacement) {
+  const scanUser = currentUser;
   try {
-    const body = { code, mode };
+    const body = { code, mode, emplacement };
     if (processingStatus) body.processingStatus = processingStatus;
     const result = await api("/api/scans", {
       method: "POST",
       body: JSON.stringify(body),
     });
+    if (scanUser !== currentUser || document.querySelector("#scan-section").hidden) return false;
+    if (result.locationRequired) {
+      if (scanMode !== "ENTREE" || scanInput.value.trim() !== code) return false;
+      scanLocationStep.hidden = false;
+      scanLocationInput.disabled = false;
+      scanInput.readOnly = true;
+      setScanFeedback("neutral", result.message);
+      document.querySelector("#scanner-status-text").textContent = result.message;
+      return false;
+    }
+    if (emplacement) cancelPendingStockEntry();
     setScanFeedback("success", result.message);
     document.querySelector("#scanner-status-text").textContent = result.message;
     if (result.label) {
@@ -1593,6 +1937,7 @@ async function processStockScan(code, mode, processingStatus = null) {
             <tr><th>Référence</th><td>${escapeHtml(result.label.reference)}</td></tr>
             <tr><th>Coiffe</th><td>${escapeHtml(result.label.coiffe)}</td></tr>
             <tr><th>Quantité</th><td>${Number(result.quantity) || "—"}</td></tr>
+            <tr><th>Emplacement</th><td>${escapeHtml(result.emplacement ?? "—")}</td></tr>
             <tr>
               <th>Statut</th>
               <td><span class="processing-status-badge ${statusClass}">${escapeHtml(processingStatusLabel)}</span></td>
@@ -1612,6 +1957,7 @@ async function processStockScan(code, mode, processingStatus = null) {
     loadScanHistory();
     return true;
   } catch (error) {
+    if (emplacement && !scanLocationStep.hidden) scanLocationInput.setAttribute("aria-invalid", "true");
     setScanFeedback("error", error.message);
     document.querySelector("#scanner-status-text").textContent = error.message;
     loadScanHistory();
@@ -1876,10 +2222,21 @@ document.addEventListener("keydown", (event) => {
   if (document.querySelector("#scan-section").hidden || appShell.hidden ||
       document.querySelector("dialog[open]") || event.ctrlKey || event.altKey || event.metaKey ||
       event.key.length !== 1 || event.target.closest("input, textarea, select, [contenteditable]")) return;
-  scanInput.focus();
+  activeStockScanInput().focus();
 });
 
 scanInput.addEventListener("scan", () => {
+  scanForm.requestSubmit();
+});
+
+scanLocationInput.addEventListener("input", (event) => {
+  scanLocationInput.removeAttribute("aria-invalid");
+  if (event.inputType === "insertFromPaste" && scanLocationInput.value.trim()) scanForm.requestSubmit();
+});
+scanLocationInput.addEventListener("scan", () => scanForm.requestSubmit());
+scanLocationInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Tab" || event.shiftKey || !scanLocationInput.value.trim()) return;
+  event.preventDefault();
   scanForm.requestSubmit();
 });
 
@@ -1891,12 +2248,9 @@ const cameraDialog = document.querySelector("#camera-dialog");
 const cameraVideo = document.querySelector("#camera-video");
 
 async function openCameraScanner() {
+  const target = activeStockScanInput();
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-    openNativeCameraCapture();
-    return;
-  }
-  if (!navigator.mediaDevices?.getUserMedia) {
-    openNativeCameraCapture();
+    openNativeCameraCapture(target);
     return;
   }
   try {
@@ -1915,7 +2269,7 @@ async function openCameraScanner() {
         if (cameraVideo.readyState < 2) return;
         try {
           const codes = await detector.detect(cameraVideo);
-          if (codes.length) acceptCameraCode(codes[0].rawValue);
+          if (cameraDialog.open && codes.length) acceptCameraCode(codes[0].rawValue, target);
         } catch (error) {
           document.querySelector("#camera-message").textContent = "Lecture en cours…";
         }
@@ -1923,27 +2277,27 @@ async function openCameraScanner() {
     } else if (window.ZXing) {
       zxingReader = new window.ZXing.BrowserMultiFormatReader();
       await zxingReader.decodeFromVideoDevice(undefined, cameraVideo, (result, error) => {
-        if (result) acceptCameraCode(result.getText());
+        if (cameraDialog.open && result) acceptCameraCode(result.getText(), target);
       });
     } else {
       closeCameraScanner();
       showToast("Lecteur QR indisponible. Rechargez la page avec une connexion Internet.");
     }
   } catch (error) {
-    openNativeCameraCapture();
+    openNativeCameraCapture(target);
     showToast("L'autorisation caméra a échoué. Utilisez la caméra native de votre téléphone.");
   }
 }
 
-function acceptCameraCode(rawValue) {
-  if (!rawValue) return;
-  scanInput.value = String(rawValue).trim();
+function acceptCameraCode(rawValue, target) {
+  if (!rawValue || target !== activeStockScanInput() || document.querySelector("#scan-section").hidden) return;
+  target.value = String(rawValue).trim();
   closeCameraScanner();
-  showToast(`Code détecté : ${scanInput.value}`);
+  showToast(`Code détecté : ${target.value}`);
   scanForm.requestSubmit();
 }
 
-function openNativeCameraCapture() {
+function openNativeCameraCapture(target) {
   if (nativeCameraInput) nativeCameraInput.remove();
   nativeCameraInput = document.createElement("input");
   nativeCameraInput.type = "file";
@@ -1963,7 +2317,7 @@ function openNativeCameraCapture() {
     try {
       reader = new window.ZXing.BrowserMultiFormatReader();
       const result = await reader.decodeFromImageUrl(objectUrl);
-      acceptCameraCode(result.getText());
+      acceptCameraCode(result.getText(), target);
     } catch (error) {
       showToast("Aucun QR ou code-barres reconnu dans la photo.");
     } finally {
@@ -2816,18 +3170,7 @@ document.querySelector("#ecopack-items-list").addEventListener("click", async (e
 
 window.addEventListener("popstate", () => {
   if (!token) return;
-  const section = window.location.pathname === "/inventaire-ecopacks"
-    ? "ecopacks"
-    : window.location.pathname === "/stock-douchette"
-      ? "scan"
-      : window.location.pathname === "/impression"
-        ? "print"
-        : window.location.pathname === "/detail"
-          ? "detail"
-          : window.location.pathname === "/administration"
-            ? "admin"
-            : "dashboard";
-  setSection(section);
+  setSection(sectionFromPath());
 });
 
 if (token) {

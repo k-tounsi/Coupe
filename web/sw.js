@@ -1,9 +1,9 @@
-const CACHE_NAME = "stock-decoupe-reimpression-session";
+const CACHE_NAME = "stock-decoupe-controle-emplacements";
 const APP_SHELL = [
   "/",
   "/index.html",
-  "/styles.css?v=impression-a5",
-  "/app.js?v=reimpression-session",
+  "/styles.css?v=controle-emplacements",
+  "/app.js?v=controle-emplacements",
   "/sage-logo.png",
   "/sage-favicon.png"
 ];

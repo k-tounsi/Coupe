@@ -228,6 +228,14 @@ def init_db():
             )
             cur.execute(
                 """
+                ALTER TABLE etiquettes_unites ADD COLUMN IF NOT EXISTS emplacement TEXT;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_etiquettes_emplacement_occupe
+                    ON etiquettes_unites (UPPER(emplacement))
+                    WHERE statut = 'EN_STOCK' AND emplacement IS NOT NULL;
+                """
+            )
+            cur.execute(
+                """
                 CREATE OR REPLACE FUNCTION notify_stock_change() RETURNS trigger AS $$
                 BEGIN
                     IF (TG_OP <> 'INSERT' AND OLD.statut = 'EN_STOCK')
@@ -238,7 +246,7 @@ def init_db():
                 END;
                 $$ LANGUAGE plpgsql;
                 CREATE OR REPLACE TRIGGER notify_stock_change
-                    AFTER INSERT OR DELETE OR UPDATE OF statut, etat_traitement, quantite, article_id
+                    AFTER INSERT OR DELETE OR UPDATE OF statut, etat_traitement, quantite, article_id, emplacement
                     ON etiquettes_unites FOR EACH ROW EXECUTE FUNCTION notify_stock_change();
                 """
             )
@@ -1093,7 +1101,14 @@ def print_pdf_direct(pdf_bytes, host, port=9100, page_format="A5_PAYSAGE"):
             + f'@PJL EOJ NAME="{job_name}"\r\n'.encode("ascii")
             + uel
         )
-        with socket.create_connection((host, int(port)), timeout=8) as connection:
+        destination = f"{host}:{port}"
+        try:
+            printer_socket = socket.create_connection((host, int(port)), timeout=8)
+        except TimeoutError as error:
+            raise ConnectionError(f"L’imprimante {destination} ne répond pas. Aucune donnée n’a été envoyée.") from error
+        except OSError as error:
+            raise ConnectionError(f"Connexion impossible à l’imprimante {destination} ({error.strerror or error}).") from error
+        with printer_socket as connection:
             connection.settimeout(8)
             connection.sendall(job)
             received = b""
@@ -1112,7 +1127,7 @@ def print_pdf_direct(pdf_bytes, host, port=9100, page_format="A5_PAYSAGE"):
             response_text = received.decode("ascii", "replace").upper()
             if "ERROR" in response_text or "OFFLINE" in response_text or "UNAVAILABLE" in response_text:
                 raise ConnectionError(
-                    "La Kyocera a refusé ou n'a pas accepté les données PCL/PJL"
+                    f"L’imprimante {destination} a refusé le travail d’impression."
                 )
         return job_mode
     finally:
@@ -1664,6 +1679,8 @@ def reprint_label(user, id_unique):
                         page_format,
                     )
                 except (ConnectionError, OSError, TimeoutError) as error:
+                    conn.rollback()
+                    app.logger.warning("Réimpression de %s impossible : %s", id_unique, error)
                     return jsonify({"error": str(error)}), 503
 
     if direct:
@@ -1726,6 +1743,36 @@ def scan_history(user):
             return jsonify(cur.fetchall())
 
 
+def normalize_stock_location(value):
+    location = clean_text(value).upper()
+    match = re.fullmatch(r"([A-Z])[ -]?([0-9]+)", location) if len(location) <= 120 else None
+    if match:
+        row = int(match[2])
+        if 1 <= row <= 9_007_199_254_740_991:
+            return f"{match[1]}{row}"
+    return ""
+
+
+STOCK_LOCATION_FORMAT_ERROR = "Emplacement invalide. Utilisez une lettre de A à Z suivie d’un numéro de ligne positif, par exemple B12."
+
+
+def stock_location_is_occupied(cur, location):
+    # Older entries may use a separator or leading zeros for the same place.
+    cur.execute(
+        """
+        SELECT 1 FROM etiquettes_unites
+        WHERE statut = 'EN_STOCK' AND UPPER(BTRIM(emplacement)) ~ %s
+        LIMIT 1
+        """,
+        (f"^{location[0]}[ -]?0*{location[1:]}$",),
+    )
+    return cur.fetchone() is not None
+
+
+def occupied_stock_location(location):
+    return jsonify({"error": f"L’emplacement {location} est occupé. Scannez un autre emplacement."}), 409
+
+
 @app.post("/api/scans")
 @require_auth
 def scan(user):
@@ -1734,6 +1781,7 @@ def scan(user):
     mode = clean_text(data.get("mode")).upper()
     processing_status = clean_text(data.get("processingStatus")).upper()
     status_description = clean_text(data.get("statusDescription"))
+    location = normalize_stock_location(data.get("emplacement"))
     processing_status_labels = {
         "COMPLET": "Complet",
         "INCOMPLET": "Incomplet",
@@ -1744,6 +1792,8 @@ def scan(user):
     if not unique_id:
         return jsonify({"error": "Code-barres requis"}), 400
     if mode == "ENTREE":
+        if "emplacement" in data and not location:
+            return jsonify({"error": STOCK_LOCATION_FORMAT_ERROR}), 400
         if not processing_status:
             processing_status = "EN_COURS"
         if processing_status not in processing_status_labels:
@@ -1779,18 +1829,29 @@ def scan(user):
 
             if mode == "ENTREE":
                 if label["statut"] == "IMPRIMEE":
-                    cur.execute(
-                        """
-                        UPDATE etiquettes_unites
-                        SET statut = 'EN_STOCK',
-                            etat_traitement = %s,
-                            description_statut = %s,
-                            date_entree = %s,
-                            operateur_entree = %s
-                        WHERE id = %s
-                        """,
-                        (processing_status, status_description, now, user["nom_complet"], label["id"]),
-                    )
+                    if not location:
+                        return jsonify({"locationRequired": True, "message": "Étiquette reconnue. Scannez l’emplacement."})
+                    if stock_location_is_occupied(cur, location):
+                        return occupied_stock_location(location)
+                    try:
+                        cur.execute(
+                            """
+                            UPDATE etiquettes_unites
+                            SET statut = 'EN_STOCK',
+                                etat_traitement = %s,
+                                description_statut = %s,
+                                date_entree = %s,
+                                operateur_entree = %s,
+                                emplacement = %s
+                            WHERE id = %s
+                            """,
+                            (processing_status, status_description, now, user["nom_complet"], location, label["id"]),
+                        )
+                    except psycopg.errors.UniqueViolation as error:
+                        if error.diag.constraint_name != "idx_etiquettes_emplacement_occupe":
+                            raise
+                        conn.rollback()
+                        return occupied_stock_location(location)
                     cur.execute(
                         """
                         INSERT INTO mouvements_logs
@@ -1802,6 +1863,7 @@ def scan(user):
                             unique_id,
                             (
                                 f"Entrée validée — {processing_status_labels[processing_status]}"
+                                + f" — Emplacement {location}"
                                 + (f" — {status_description}" if status_description else "")
                             ),
                             user["nom_complet"],
@@ -1813,7 +1875,11 @@ def scan(user):
                         "processingStatus": processing_status,
                         "processingStatusLabel": processing_status_labels[processing_status],
                         "statusDescription": status_description,
-                        "message": f"Entrée validée — stock +{label['quantite']} — {processing_status_labels[processing_status]}",
+                        "message": (
+                            f"Entrée validée — stock +{label['quantite']} — "
+                            f"{processing_status_labels[processing_status]} — Emplacement {location}"
+                        ),
+                        "emplacement": location,
                         "quantity": label["quantite"],
                         "label": {
                             "id": unique_id,
@@ -1863,10 +1929,12 @@ def scan(user):
                     }
             else:
                 if label["statut"] == "EN_STOCK":
+                    released_location = label.get("emplacement")
+                    release_note = f" — Emplacement {released_location} libéré" if released_location else ""
                     cur.execute(
                         """
                         UPDATE etiquettes_unites
-                        SET statut = 'SORTIE', date_sortie = %s, operateur_sortie = %s
+                        SET statut = 'SORTIE', date_sortie = %s, operateur_sortie = %s, emplacement = NULL
                         WHERE id = %s
                         """,
                         (now, user["nom_complet"], label["id"]),
@@ -1875,9 +1943,9 @@ def scan(user):
                         """
                         INSERT INTO mouvements_logs
                             (etiquette_id, id_unique, type_action, message, operateur)
-                        VALUES (%s, %s, 'SORTIE', 'Sortie validée', %s)
+                        VALUES (%s, %s, 'SORTIE', %s, %s)
                         """,
-                        (label["id"], unique_id, user["nom_complet"]),
+                        (label["id"], unique_id, "Sortie validée" + release_note, user["nom_complet"]),
                     )
                     processing_status = label.get("etat_traitement") or "EN_COURS"
                     processing_status_labels = {
@@ -1891,7 +1959,8 @@ def scan(user):
                         "processingStatus": processing_status,
                         "processingStatusLabel": processing_status_labels.get(processing_status, "En cours de traitement"),
                         "statusDescription": label.get("description_statut") or "",
-                        "message": f"Sortie validée — stock -{label['quantite']}",
+                        "message": f"Sortie validée — stock -{label['quantite']}" + release_note,
+                        "emplacement": released_location,
                         "quantity": label["quantite"],
                         "label": {
                             "id": unique_id,
@@ -2450,7 +2519,7 @@ def dashboard_stock_cell(user):
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                SELECT e.numero_chariot::text, e.id_unique, e.quantite,
+                SELECT e.numero_chariot::text, e.emplacement, e.id_unique, e.quantite,
                        a.projet, a.reference, a.designation, a.ligne,
                        e.date_entree, e.operateur_entree, e.date_impression,
                        e.operateur_impression, e.description_statut
@@ -2460,11 +2529,32 @@ def dashboard_stock_cell(user):
                   AND e.statut = 'EN_STOCK'
                   AND COALESCE(e.etat_traitement, 'EN_COURS') = %s
                   {" ".join(filters)}
-                ORDER BY e.numero_chariot ASC NULLS LAST, a.reference, e.id
+                ORDER BY e.date_entree ASC NULLS LAST, e.id ASC
                 """,
                 tuple(params),
             )
             return jsonify(cur.fetchall())
+
+
+@app.get("/api/admin/locations")
+@require_admin
+def stock_locations(user):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT e.emplacement, e.numero_chariot::text, e.id_unique, e.quantite,
+                   e.date_entree, e.operateur_entree, e.date_impression, e.operateur_impression,
+                   e.description_statut, a.projet, a.reference, a.version, a.coiffe, a.ligne, a.designation
+            FROM etiquettes_unites e
+            JOIN articles_referentiel a ON a.id = e.article_id
+            WHERE e.statut = 'EN_STOCK' AND e.emplacement IS NOT NULL
+            ORDER BY e.date_entree ASC NULLS LAST, e.id ASC
+            """
+        )
+        occupied = cur.fetchall()
+        cur.execute("SELECT COUNT(*) AS total FROM etiquettes_unites WHERE statut = 'EN_STOCK' AND emplacement IS NULL")
+        unassigned = cur.fetchone()["total"]
+    return jsonify({"occupied": occupied, "unassigned": unassigned})
 
 
 @app.get("/api/dashboard/report.pptx")
@@ -2988,10 +3078,11 @@ def stock_adjustment(user):
                 UPDATE etiquettes_unites
                 SET statut = %s,
                     date_entree = CASE WHEN %s = 'EN_STOCK' THEN COALESCE(date_entree, %s) ELSE date_entree END,
-                    date_sortie = CASE WHEN %s = 'SORTIE' THEN COALESCE(date_sortie, %s) ELSE date_sortie END
+                    date_sortie = CASE WHEN %s = 'SORTIE' THEN COALESCE(date_sortie, %s) ELSE date_sortie END,
+                    emplacement = CASE WHEN %s = 'EN_STOCK' THEN emplacement ELSE NULL END
                 WHERE id = %s
                 """,
-                (status, status, now, status, now, label["id"]),
+                (status, status, now, status, now, status, label["id"]),
             )
             cur.execute(
                 """
@@ -3035,6 +3126,44 @@ def assign_label_cart(user, id_unique):
                 (label["id"], id_unique, f"Chariot n° {label['numero_chariot']} renseigné", user["nom_complet"]),
             )
     return jsonify({"numero_chariot": label["numero_chariot"]})
+
+
+@app.patch("/api/admin/labels/<id_unique>/location")
+@require_admin
+def assign_label_location(user, id_unique):
+    data = request.get_json(silent=True) or {}
+    location = normalize_stock_location(data.get("emplacement"))
+    if not location:
+        return jsonify({"error": STOCK_LOCATION_FORMAT_ERROR}), 400
+
+    try:
+        with get_connection() as conn, conn.cursor() as cur:
+            if stock_location_is_occupied(cur, location):
+                return occupied_stock_location(location)
+            cur.execute(
+                """
+                UPDATE etiquettes_unites SET emplacement = %s
+                WHERE id_unique = %s AND statut = 'EN_STOCK' AND emplacement IS NULL
+                RETURNING id
+                """,
+                (location, id_unique),
+            )
+            label = cur.fetchone()
+            if not label:
+                return jsonify({"error": "L’étiquette a changé. Rouvrez le détail du stock."}), 409
+            cur.execute(
+                """
+                INSERT INTO mouvements_logs
+                    (etiquette_id, id_unique, type_action, message, operateur)
+                VALUES (%s, %s, 'MODIFICATION_EMPLACEMENT', %s, %s)
+                """,
+                (label["id"], id_unique, f"Emplacement {location} renseigné", user["nom_complet"]),
+            )
+    except psycopg.errors.UniqueViolation as error:
+        if error.diag.constraint_name != "idx_etiquettes_emplacement_occupe":
+            raise
+        return occupied_stock_location(location)
+    return jsonify({"emplacement": location})
 
 
 @app.get("/api/admin/logins")

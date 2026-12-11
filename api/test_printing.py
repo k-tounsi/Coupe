@@ -201,6 +201,28 @@ class PrintingTests(unittest.TestCase):
             names.append(name)
         self.assertNotEqual(*names)
 
+    def test_reprint_timeout_identifies_destination_and_rolls_back(self):
+        with patch.object(application, "get_connection") as connection, patch.object(
+            application.socket, "create_connection", side_effect=TimeoutError("timed out"),
+        ) as connect, patch.object(application.os.path, "exists", return_value=False):
+            database = connection.return_value.__enter__.return_value
+            cursor = database.cursor.return_value.__enter__.return_value
+            cursor.fetchone.side_effect = [
+                {**self.article, "id": 11, "id_unique": "TC-FAIL", "quantite": 20},
+                {
+                    "enabled": True, "model": "HP LaserJet Pro M404dn",
+                    "ip_address": "192.0.2.2", "port": 9100,
+                    "operateur_model": "HP LaserJet Pro M404dn",
+                    "operateur_ip_address": "192.0.2.2", "operateur_port": 9100,
+                },
+            ]
+            response = self.client.post("/api/admin/labels/TC-FAIL/reprint", json={"direct": True, "printerId": "2"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("192.0.2.2:9100", response.json["error"])
+        self.assertIn("Aucune donnée", response.json["error"])
+        connect.assert_called_once_with(("192.0.2.2", 9100), timeout=8)
+        database.rollback.assert_called_once()
+
     def test_explicit_printer_choice_routes_print_and_reprint(self):
         config = {
             "enabled": True, "ip_address": None, "port": 9100,
