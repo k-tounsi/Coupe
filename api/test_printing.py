@@ -236,7 +236,7 @@ class PrintingTests(unittest.TestCase):
                         ]
                         url = "/api/labels/print"
                     else:
-                        cursor.fetchone.side_effect = [label, config, config]
+                        cursor.fetchone.side_effect = [label, config]
                         url = f"/api/admin/labels/{label['id_unique']}/reprint"
                     response = self.client.post(url, json={
                         "articleId": 7, "quantity": 20, "confirmed": True,
@@ -249,6 +249,10 @@ class PrintingTests(unittest.TestCase):
                     self.assertIn(label["id_unique"].encode(), pdf_content(send.call_args.args[0]))
                     if action == "reprint":
                         self.assertEqual(response.json["id"], label["id_unique"])
+                        document = send.call_args.args[0]
+                        self.assert_a5(document, 1)
+                        self.assertEqual(pdf_content(document).count(label["id_unique"].encode()), 2)
+                        self.assertIn(b"validation", pdf_content(document))
                         self.assertFalse(any(
                             "INSERT INTO etiquettes_unites" in call.args[0]
                             for call in cursor.execute.call_args_list
@@ -416,13 +420,15 @@ class PrintingTests(unittest.TestCase):
             cursor.fetchone.return_value = {
                 **self.article, "id": 11, "article_id": 7, "quantite": 20,
                 "id_unique": "TC-123456ABCDEF", "format_impression": "custom", "statut": "ENTREE",
+                "numero_chariot": 210,
             }
             response = self.client.post("/api/admin/labels/TC-123456ABCDEF/reprint", json={"preserve": True})
         self.assertEqual(response.status_code, 200)
         self.assert_a5(response.data, 1)
         content = pdf_content(response.data)
         self.assertIn(b"DUPLICATA", content)
-        self.assertIn(b"TC-123456ABCDEF", content)
+        self.assertEqual(content.count(b"TC-123456ABCDEF"), 2)
+        self.assertEqual(content.count(b"(210)"), 2)
         self.assertIn(b"Version : V1", content)
         self.assertFalse(any("INSERT INTO etiquettes_unites" in call.args[0] for call in cursor.execute.call_args_list))
 

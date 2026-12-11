@@ -14,13 +14,16 @@ import shutil
 from base64 import b64encode
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+from contextlib import closing
 from functools import wraps
+from threading import BoundedSemaphore
+from time import monotonic
 from uuid import uuid4
 from xml.sax.saxutils import escape
 
 import bcrypt
 import psycopg
-from flask import Flask, g, jsonify, request, send_file
+from flask import Flask, Response, g, jsonify, request, send_file
 from psycopg.rows import dict_row
 from openpyxl import Workbook, load_workbook
 from reportlab.graphics.barcode import code128, createBarcodeDrawing
@@ -40,6 +43,7 @@ from pptx.util import Inches, Pt
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("APP_SESSION_SECRET", "change-this-local-session-secret")
+dashboard_stream_slots = BoundedSemaphore(8)
 
 PAGE_FORMATS = {
     "A4": (210, 297),
@@ -220,6 +224,22 @@ def init_db():
                 """
                 ALTER TABLE etiquettes_unites
                 ADD COLUMN IF NOT EXISTS numero_chariot BIGINT
+                """
+            )
+            cur.execute(
+                """
+                CREATE OR REPLACE FUNCTION notify_stock_change() RETURNS trigger AS $$
+                BEGIN
+                    IF (TG_OP <> 'INSERT' AND OLD.statut = 'EN_STOCK')
+                       OR (TG_OP <> 'DELETE' AND NEW.statut = 'EN_STOCK') THEN
+                        PERFORM pg_notify('stock_changed', '');
+                    END IF;
+                    RETURN NULL;
+                END;
+                $$ LANGUAGE plpgsql;
+                CREATE OR REPLACE TRIGGER notify_stock_change
+                    AFTER INSERT OR DELETE OR UPDATE OF statut, etat_traitement, quantite, article_id
+                    ON etiquettes_unites FOR EACH ROW EXECUTE FUNCTION notify_stock_change();
                 """
             )
             cur.execute(
@@ -1556,7 +1576,6 @@ def reprint_label(user, id_unique):
         print_role = get_print_role(user["role"], data.get("printerId"))
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
-    page_format = "A5_PAYSAGE"
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -1571,6 +1590,29 @@ def reprint_label(user, id_unique):
             label = cur.fetchone()
             if not label:
                 return jsonify({"error": "Étiquette inconnue"}), 404
+
+            cur.execute(
+                """
+                SELECT enabled, ip_address, port, model, default_format,
+                       magasinier_model, magasinier_ip_address, magasinier_port,
+                       operateur_model, operateur_ip_address, operateur_port
+                FROM printer_config WHERE id = 1
+                """
+            )
+            printer = cur.fetchone()
+            page_format = normalize_page_format(printer.get("default_format") if printer else None)
+            if direct:
+                if not printer or not printer["enabled"]:
+                    return jsonify({"error": "Impression directe désactivée : configurez et activez l'imprimante"}), 409
+                role_printer = get_role_printer(printer, print_role)
+                if not role_printer["ip_address"]:
+                    return jsonify({"error": "Impression directe désactivée : aucune adresse IP configurée pour ce rôle"}), 409
+                if role_printer["model"] not in (
+                    "Kyocera 1060",
+                    "HP Color LaserJet Pro MFP 3303",
+                    "HP LaserJet Pro M404dn",
+                ):
+                    return jsonify({"error": "Modèle d'imprimante non pris en charge"}), 409
 
             if preserve:
                 printed_id = label["id_unique"]
@@ -1608,43 +1650,12 @@ def reprint_label(user, id_unique):
                     user["nom_complet"],
                 ),
             )
+            pdf = build_label_pdf(
+                label, [label["quantite"]], [printed_id], page_format,
+                duplicate=True, chariot=label.get("numero_chariot"),
+                printed_by=user["nom_complet"],
+            )
             if direct:
-                cur.execute(
-                    """
-                    SELECT enabled, ip_address, port, model, default_format,
-                           magasinier_model, magasinier_ip_address, magasinier_port,
-                           operateur_model, operateur_ip_address, operateur_port
-                    FROM printer_config WHERE id = 1
-                    """
-                )
-                printer = cur.fetchone()
-                if not printer or not printer["enabled"]:
-                    return jsonify({"error": "Impression directe désactivée : configurez et activez l'imprimante"}), 409
-                role_printer = get_role_printer(printer, print_role)
-                if not role_printer["ip_address"]:
-                    return jsonify({"error": "Impression directe désactivée : aucune adresse IP configurée pour ce rôle"}), 409
-                if role_printer["model"] not in (
-                    "Kyocera 1060",
-                    "HP Color LaserJet Pro MFP 3303",
-                    "HP LaserJet Pro M404dn",
-                ):
-                    return jsonify({"error": "Modèle d'imprimante non pris en charge"}), 409
-                page_format = normalize_page_format(printer.get("default_format", "A5_PAYSAGE"))
-                pdf = build_label_pdf(
-                    {
-                        "projet": label["projet"],
-                        "version": label["version"],
-                        "coiffe": label["coiffe"],
-                        "reference": label["reference"],
-                        "designation": label.get("designation", ""),
-                    },
-                    [label["quantite"]],
-                    [printed_id],
-                    page_format,
-                    duplicate=True,
-                    chariot=label.get("numero_chariot"),
-                    printed_by=user["nom_complet"],
-                )
                 try:
                     print_pdf_direct(
                         pdf,
@@ -1655,30 +1666,6 @@ def reprint_label(user, id_unique):
                 except (ConnectionError, OSError, TimeoutError) as error:
                     return jsonify({"error": str(error)}), 503
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT default_format FROM printer_config WHERE id = 1")
-            printer_config = cur.fetchone()
-    page_format = normalize_page_format(
-        printer_config.get("default_format", "A5_PAYSAGE") if printer_config else "A5_PAYSAGE"
-    )
-
-    article = {
-        "projet": label["projet"],
-        "version": label["version"],
-        "coiffe": label["coiffe"],
-        "reference": label["reference"],
-        "designation": label.get("designation", ""),
-    }
-    pdf = build_label_pdf(
-        article,
-        [label["quantite"]],
-        [printed_id],
-        page_format,
-        duplicate=True,
-        chariot=label.get("numero_chariot"),
-        printed_by=user["nom_complet"],
-    )
     if direct:
         return jsonify({
             "status": "printed",
@@ -2259,6 +2246,31 @@ def update_ecopack_item(user, item_id):
             if not item:
                 return jsonify({"error": "Article écopack introuvable"}), 404
     return jsonify(item)
+
+
+@app.get("/api/dashboard/events")
+@require_auth
+def dashboard_events(user):
+    def events():
+        if not dashboard_stream_slots.acquire(blocking=False):
+            return
+        try:
+            with get_connection() as conn:
+                conn.autocommit = True
+                conn.execute("LISTEN stock_changed")
+                yield "data: stock\n\n"
+                deadline = monotonic() + 300
+                while monotonic() < deadline:
+                    with closing(conn.notifies(timeout=15, stop_after=1)) as notifications:
+                        changed = next(notifications, None) is not None
+                    yield "data: stock\n\n" if changed else ": heartbeat\n\n"
+        finally:
+            dashboard_stream_slots.release()
+
+    return Response(events(), mimetype="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+    })
 
 
 @app.get("/api/dashboard")

@@ -9,6 +9,7 @@ let printerModelName = "Kyocera 1060";
 let scanMode = "ENTREE";
 let selectedDashboardLine = "";
 let dashboardTimer = null;
+let dashboardEventsController = null;
 let dashboardSource = null;
 let dashboardRequestId = 0;
 let idleTimer = null;
@@ -17,6 +18,7 @@ let dashboardFilters = { project: "", version: "", coiffe: "", reference: "" };
 let detailPage = 1;
 const DETAIL_PAGE_SIZE = 8;
 const IDLE_DELAY = 5000;
+const SESSION_PRINTER_KEY = "tc_session_printer_id";
 const IDLE_FILTER_EVENTS = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
 
 async function api(path, options = {}) {
@@ -112,6 +114,8 @@ function setSection(section) {
 }
 
 function completeLogin(result) {
+  localStorage.setItem(SESSION_PRINTER_KEY, "");
+  sessionStorage.removeItem(SESSION_PRINTER_KEY);
   token = result.token;
   currentUser = result.user;
   localStorage.setItem("tc_token", token);
@@ -229,6 +233,11 @@ async function initializeApp() {
 
 function logout() {
   stopIdleTimer();
+  stopDashboardRefresh();
+  dashboardRequestId++;
+  localStorage.setItem(SESSION_PRINTER_KEY, "");
+  sessionStorage.removeItem(SESSION_PRINTER_KEY);
+  document.querySelector("#print-confirm-dialog").close("cancel");
   document.body.classList.remove("dashboard-idle", "dashboard-immersive", "dashboard-menu-open");
   token = null;
   currentUser = null;
@@ -255,7 +264,7 @@ async function loadDashboard(line = "") {
   const requestId = ++dashboardRequestId;
   try {
     selectedDashboardLine = line;
-    const result = await api(`/api/dashboard${line ? `?line=${encodeURIComponent(line)}` : ""}`);
+    const result = await api(`/api/dashboard${line ? `?line=${encodeURIComponent(line)}` : ""}`, { cache: "no-store" });
     if (requestId !== dashboardRequestId) return;
     dashboardSource = result;
     applySavedDashboardFilters();
@@ -822,11 +831,46 @@ window.addEventListener("resize", fitDashboardTable);
 function startDashboardRefresh() {
   stopDashboardRefresh();
   dashboardTimer = window.setInterval(() => loadDashboard(selectedDashboardLine), 30000);
+  dashboardEventsController = new AbortController();
+  listenForDashboardChanges(dashboardEventsController.signal);
 }
 
 function stopDashboardRefresh() {
   if (dashboardTimer) window.clearInterval(dashboardTimer);
   dashboardTimer = null;
+  dashboardEventsController?.abort();
+  dashboardEventsController = null;
+}
+
+async function listenForDashboardChanges(signal) {
+  while (!signal.aborted) {
+    try {
+      const response = await fetch("/api/dashboard/events", {
+        headers: { "Authorization": `Bearer ${token}` },
+        cache: "no-store",
+        signal,
+      });
+      if (response.status === 401 || response.status === 403) return;
+      if (!response.ok || !response.body) throw new Error("Flux de stock indisponible");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      try {
+        while (!signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done || signal.aborted) break;
+          const frames = (pending + decoder.decode(value, { stream: true })).split("\n\n");
+          pending = frames.pop();
+          if (frames.includes("data: stock")) loadDashboard(selectedDashboardLine);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } catch {
+      // The regular refresh remains available while the event stream reconnects.
+    }
+    if (!signal.aborted) await new Promise((resolve) => window.setTimeout(resolve, 3000));
+  }
 }
 
 document.querySelector("#export-dashboard-ppt").addEventListener("click", async () => {
@@ -1081,6 +1125,7 @@ async function runPrintRequest(action) {
 }
 
 async function confirmPrint(dialog) {
+  const printUser = currentUser;
   dialog.returnValue = "";
   const decision = await new Promise((resolve) => {
     dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
@@ -1089,7 +1134,9 @@ async function confirmPrint(dialog) {
   const printerId = printerSelect.value || undefined;
   printerSelect.value = "";
   dialog.returnValue = "";
-  return { confirmed: decision === "confirm", printerId };
+  const confirmed = decision === "confirm" && currentUser === printUser && localStorage.getItem("tc_token") === token;
+  if (confirmed && printerId) localStorage.setItem(SESSION_PRINTER_KEY, printerId);
+  return { confirmed, printerId };
 }
 
 document.querySelector("#printed-labels-list").addEventListener("click", (event) => {
@@ -1098,12 +1145,15 @@ document.querySelector("#printed-labels-list").addEventListener("click", (event)
 });
 
 async function reprintLabel(labelId) {
+  const printUser = currentUser;
   const printer = await loadPrinterConfigForConfirmation();
-  if (!printer) return;
-  const direct = printer.printers.some((item) => item.enabled);
-  setPrintConfirmMode("reprint", direct);
-  const dialog = document.querySelector("#print-confirm-dialog");
-  document.querySelector("#print-confirm-details").innerHTML = `
+  if (!printer || printUser !== currentUser) return;
+  const { direct, selectedPrinterId } = printer;
+  let printerId = selectedPrinterId;
+  if (!printerId) {
+    setPrintConfirmMode("reprint", direct);
+    const dialog = document.querySelector("#print-confirm-dialog");
+    document.querySelector("#print-confirm-details").innerHTML = `
     <div><span>Nombre d'étiquettes</span><strong>1</strong></div>
     <div><span>ID unique</span><strong>${escapeHtml(labelId)}</strong></div>
     <div><span>Dimensions</span><strong>${printer.label_width_mm} × ${printer.label_height_mm} mm</strong></div>
@@ -1112,8 +1162,10 @@ async function reprintLabel(labelId) {
       <strong id="print-confirm-printer-name">${direct ? "Choisissez l'imprimante 1 ou 2 ci-dessous" : "PDF A5 — impression directe disponible après configuration"}</strong>
     </div>
   `;
-  const { confirmed, printerId } = await confirmPrint(dialog);
-  if (!confirmed) return;
+    const decision = await confirmPrint(dialog);
+    if (!decision.confirmed) return;
+    printerId = decision.printerId;
+  }
   try {
     const response = await fetch(`/api/admin/labels/${encodeURIComponent(labelId)}/reprint`, {
       method: "POST",
@@ -1165,27 +1217,25 @@ async function printLabels() {
   const articleId = selectedArticle.id;
   const quantity = quantityInput.valueAsNumber;
   const chariot = chariotInput.value;
+  const printUser = currentUser;
   const request = referenceRequest;
-  const formMatchesRequest = () => request === referenceRequest && articleId === selectedArticle?.id
+  const formMatchesRequest = () => printUser === currentUser
+    && request === referenceRequest && articleId === selectedArticle?.id
     && quantity === quantityInput.valueAsNumber && chariot === chariotInput.value;
-
-  let preview;
-  try {
-    preview = await api("/api/labels/preview", {
-      method: "POST",
-      body: JSON.stringify({ articleId: Number(articleId), quantity }),
-    });
-  } catch (error) {
-    showToast(error.message);
-    return;
-  }
 
   const printer = await loadPrinterConfigForConfirmation();
   if (!printer || !formMatchesRequest()) return;
-  const direct = printer.printers.some((item) => item.enabled);
-  setPrintConfirmMode("print", direct);
-  const dialog = document.querySelector("#print-confirm-dialog");
-  document.querySelector("#print-confirm-details").innerHTML = `
+  const { direct, selectedPrinterId } = printer;
+  let printerId = selectedPrinterId;
+  if (!printerId) {
+    const preview = await api("/api/labels/preview", {
+      method: "POST",
+      body: JSON.stringify({ articleId: Number(articleId), quantity }),
+    });
+    if (!formMatchesRequest()) return;
+    setPrintConfirmMode("print", direct);
+    const dialog = document.querySelector("#print-confirm-dialog");
+    document.querySelector("#print-confirm-details").innerHTML = `
     <div><span>Nombre d'étiquettes</span><strong>${preview.labels.length}</strong></div>
     <div><span>Quantité totale</span><strong>${quantity} pièces</strong></div>
     <div><span>N° de chariot</span><strong>${escapeHtml(chariot)}</strong></div>
@@ -1198,8 +1248,10 @@ async function printLabels() {
     </div>
     ${preview.remainder ? `<p class="remainder-note">Inclut 1 étiquette reliquat de ${preview.remainder} pièce(s).</p>` : ""}
   `;
-  const { confirmed, printerId } = await confirmPrint(dialog);
-  if (!confirmed || !formMatchesRequest()) return;
+    const decision = await confirmPrint(dialog);
+    if (!decision.confirmed || !formMatchesRequest()) return;
+    printerId = decision.printerId;
+  }
 
   try {
     const response = await fetch("/api/labels/print", {
@@ -1213,7 +1265,7 @@ async function printLabels() {
         quantity,
         chariot,
         format: printer.default_format,
-        confirmed,
+        confirmed: true,
         direct,
         printerId,
       }),
@@ -1239,7 +1291,22 @@ async function printLabels() {
 async function loadPrinterConfigForConfirmation() {
   try {
     const config = await api("/api/printer/status");
+    if (!token || localStorage.getItem("tc_token") !== token) {
+      throw new Error("La session a changé. Reconnectez-vous pour imprimer.");
+    }
     const direct = config.printers.some((printer) => printer.enabled);
+    const savedPrinterId = localStorage.getItem(SESSION_PRINTER_KEY);
+    const selectedPrinterId = (savedPrinterId ?? sessionStorage.getItem(SESSION_PRINTER_KEY)) || undefined;
+    if (selectedPrinterId) {
+      if (!config.printers.some((printer) => printer.id === selectedPrinterId && printer.enabled)) {
+        throw new Error("L’imprimante de cette session est désactivée. Reconnectez-vous pour en choisir une autre.");
+      }
+      if (savedPrinterId === null) {
+        localStorage.setItem(SESSION_PRINTER_KEY, selectedPrinterId);
+        sessionStorage.removeItem(SESSION_PRINTER_KEY);
+      }
+      return { ...config, direct, selectedPrinterId };
+    }
     document.querySelector("#print-printer-field").hidden = !direct;
     printerSelect.required = direct;
     printerSelect.disabled = !direct;
@@ -1252,7 +1319,7 @@ async function loadPrinterConfigForConfirmation() {
       option.disabled = !printer.enabled;
       printerSelect.add(option);
     }
-    return config;
+    return { ...config, direct };
   } catch (error) {
     showToast(error.message);
     return null;
