@@ -94,7 +94,7 @@ class PrintingTests(unittest.TestCase):
                 {"id": 12, "id_unique": "TC-" + "B" * 12},
             ]
             response = self.client.post("/api/labels/print", json={
-                "articleId": 7, "quantity": 23, "confirmed": True, "direct": False,
+                "articleId": 7, "chariot": "210", "quantity": 23, "confirmed": True, "direct": False,
             })
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.mimetype, "application/pdf")
@@ -261,7 +261,7 @@ class PrintingTests(unittest.TestCase):
                         cursor.fetchone.side_effect = [label, config]
                         url = f"/api/admin/labels/{label['id_unique']}/reprint"
                     response = self.client.post(url, json={
-                        "articleId": 7, "quantity": 20, "confirmed": True,
+                        "articleId": 7, "chariot": "210", "quantity": 20, "confirmed": True,
                         "preserve": True, "direct": True, "printerId": printer_id,
                     })
                     self.assertEqual(response.status_code, 200, response.json)
@@ -287,7 +287,7 @@ class PrintingTests(unittest.TestCase):
                     application, "get_connection",
                 ) as connection, patch.object(application, "print_pdf_direct") as send:
                     response = self.client.post(url, json={
-                        "articleId": 7, "quantity": 20, "direct": True,
+                        "articleId": 7, "chariot": "210", "quantity": 20, "direct": True,
                         "printerId": printer_id,
                     })
                     self.assertEqual(response.status_code, 400)
@@ -358,7 +358,7 @@ class PrintingTests(unittest.TestCase):
                 )
                 url = "/api/labels/print" if action == "print" else f"/api/admin/labels/{label['id_unique']}/reprint"
                 response = self.client.post(url, json={
-                    "articleId": 7, "quantity": 20, "confirmed": True,
+                    "articleId": 7, "chariot": "210", "quantity": 20, "confirmed": True,
                     "preserve": True, "direct": True, "printerId": "2",
                 })
                 self.assertEqual(response.status_code, 503 if action == "print" else 409)

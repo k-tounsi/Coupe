@@ -1,9 +1,9 @@
-const CACHE_NAME = "stock-decoupe-quantite-sweetalert";
+const CACHE_NAME = "stock-decoupe-chariot-obligatoire";
 const APP_SHELL = [
   "/",
   "/index.html",
   "/styles.css?v=controle-emplacements",
-  "/app.js?v=quantite-sweetalert",
+  "/app.js?v=chariot-obligatoire",
   "/sweetalert2.all.min.js",
   "/sage-logo.png",
   "/sage-favicon.png"

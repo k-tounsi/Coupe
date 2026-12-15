@@ -234,7 +234,7 @@
               <form id="print-form">
                 <div class="print-fields">
                   <label><span>Référence à scanner</span><input name="reference" type="text" autocomplete="off" spellcheck="false" aria-describedby="reference-feedback" required /></label>
-                  <label><span>N° de chariot</span><input name="chariot" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="18" required /></label>
+                  <label><span>N° de chariot *</span><input name="chariot" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="18" required /></label>
                   <p id="reference-feedback" class="reference-feedback" role="alert" hidden></p>
                   <label id="reference-choice" hidden><span>Article correspondant</span><select name="articleChoice"></select></label>
                   <label><span>▦ Projet</span><input name="project" readonly /></label>
@@ -1144,6 +1144,6 @@
 
     <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
     <script src="/sweetalert2.all.min.js"></script>
-    <script src="/app.js?v=quantite-sweetalert"></script>
+    <script src="/app.js?v=chariot-obligatoire"></script>
   </body>
 </html>

@@ -821,8 +821,8 @@ def labels_print(user):
     data = request.get_json(silent=True) or {}
     article_id = data.get("articleId")
     chariot = data.get("chariot")
-    if chariot is not None and not re.fullmatch(r"[0-9]{1,18}", str(chariot)):
-        return jsonify({"error": "Le numéro de chariot doit être un entier."}), 400
+    if not re.fullmatch(r"[0-9]{1,18}", str(chariot)):
+        return jsonify({"error": "Saisissez un numéro de chariot de 1 à 18 chiffres."}), 400
     label_format = normalize_page_format(data.get("format"))
     confirmed = bool(data.get("confirmed"))
     direct = bool(data.get("direct"))

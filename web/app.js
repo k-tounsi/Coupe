@@ -1232,6 +1232,18 @@ const printForm = document.querySelector("#print-form");
 const referenceInput = printForm.elements.reference;
 const chariotInput = printForm.elements.chariot;
 const quantityInput = printForm.elements.quantity;
+chariotInput.addEventListener("invalid", (event) => {
+  event.preventDefault();
+  if (Swal.isVisible()) return;
+  Swal.fire({
+    icon: "warning",
+    title: "N° de chariot obligatoire",
+    text: "Saisissez un numéro de chariot de 1 à 18 chiffres.",
+    confirmButtonText: "D’accord",
+    confirmButtonColor: "#15803d",
+    returnFocus: false
+  }).then(() => chariotInput.focus());
+});
 quantityInput.addEventListener("invalid", (event) => {
   event.preventDefault();
   if (Swal.isVisible()) return;
