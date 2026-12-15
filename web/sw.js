@@ -1,9 +1,9 @@
-const CACHE_NAME = "stock-decoupe-chariot-obligatoire";
+const CACHE_NAME = "stock-decoupe-alerte-blocage-premier-plan";
 const APP_SHELL = [
   "/",
   "/index.html",
-  "/styles.css?v=controle-emplacements",
-  "/app.js?v=chariot-obligatoire",
+  "/styles.css?v=blocage-emplacements",
+  "/app.js?v=alerte-blocage-premier-plan",
   "/sweetalert2.all.min.js",
   "/sage-logo.png",
   "/sage-favicon.png"

@@ -229,6 +229,7 @@ def init_db():
             cur.execute(
                 """
                 ALTER TABLE etiquettes_unites ADD COLUMN IF NOT EXISTS emplacement TEXT;
+                ALTER TABLE etiquettes_unites ADD COLUMN IF NOT EXISTS emplacement_bloque BOOLEAN NOT NULL DEFAULT FALSE;
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_etiquettes_emplacement_occupe
                     ON etiquettes_unites (UPPER(emplacement))
                     WHERE statut = 'EN_STOCK' AND emplacement IS NOT NULL;
@@ -246,7 +247,7 @@ def init_db():
                 END;
                 $$ LANGUAGE plpgsql;
                 CREATE OR REPLACE TRIGGER notify_stock_change
-                    AFTER INSERT OR DELETE OR UPDATE OF statut, etat_traitement, quantite, article_id, emplacement
+                    AFTER INSERT OR DELETE OR UPDATE OF statut, etat_traitement, quantite, article_id, emplacement, emplacement_bloque
                     ON etiquettes_unites FOR EACH ROW EXECUTE FUNCTION notify_stock_change();
                 """
             )
@@ -1745,26 +1746,27 @@ def scan_history(user):
 
 def normalize_stock_location(value):
     location = clean_text(value).upper()
-    match = re.fullmatch(r"([A-Z])[ -]?([0-9]+)", location) if len(location) <= 120 else None
+    match = re.fullmatch(r"U([12])-([CI])-([A-Z])([0-9]+)", location) if len(location) <= 120 else None
     if match:
-        row = int(match[2])
+        row = int(match[4])
         if 1 <= row <= 9_007_199_254_740_991:
-            return f"{match[1]}{row}"
+            return f"U{match[1]}-{match[2]}-{match[3]}{row}"
     return ""
 
 
-STOCK_LOCATION_FORMAT_ERROR = "Emplacement invalide. Utilisez une lettre de A à Z suivie d’un numéro de ligne positif, par exemple B12."
+STOCK_LOCATION_FORMAT_ERROR = "Emplacement invalide. Format attendu : U1-C-B1 ou U2-I-C4 (usine 1 ou 2, C complet ou I incomplet)."
 
 
 def stock_location_is_occupied(cur, location):
-    # Older entries may use a separator or leading zeros for the same place.
+    factory, _, place = location.split("-", 2)
+    letter, row = place[0], place[1:]
     cur.execute(
         """
         SELECT 1 FROM etiquettes_unites
         WHERE statut = 'EN_STOCK' AND UPPER(BTRIM(emplacement)) ~ %s
         LIMIT 1
         """,
-        (f"^{location[0]}[ -]?0*{location[1:]}$",),
+        (f"^{factory}-[CI]-{letter}0*{row}$",),
     )
     return cur.fetchone() is not None
 
@@ -1842,7 +1844,8 @@ def scan(user):
                                 description_statut = %s,
                                 date_entree = %s,
                                 operateur_entree = %s,
-                                emplacement = %s
+                                emplacement = %s,
+                                emplacement_bloque = FALSE
                             WHERE id = %s
                             """,
                             (processing_status, status_description, now, user["nom_complet"], location, label["id"]),
@@ -1929,12 +1932,23 @@ def scan(user):
                     }
             else:
                 if label["statut"] == "EN_STOCK":
+                    if label["emplacement_bloque"]:
+                        cur.execute(
+                            """
+                            INSERT INTO mouvements_logs
+                                (etiquette_id, id_unique, type_action, message, operateur)
+                            VALUES (%s, %s, 'ERREUR_SCAN', %s, %s)
+                            """,
+                            (label["id"], unique_id, "Sortie couture refusée : emplacement bloqué par l’administrateur", user["nom_complet"]),
+                        )
+                        return jsonify({"error": "Sortie couture refusée : emplacement bloqué par l’administrateur."}), 409
                     released_location = label.get("emplacement")
                     release_note = f" — Emplacement {released_location} libéré" if released_location else ""
                     cur.execute(
                         """
                         UPDATE etiquettes_unites
-                        SET statut = 'SORTIE', date_sortie = %s, operateur_sortie = %s, emplacement = NULL
+                        SET statut = 'SORTIE', date_sortie = %s, operateur_sortie = %s,
+                            emplacement = NULL, emplacement_bloque = FALSE
                         WHERE id = %s
                         """,
                         (now, user["nom_complet"], label["id"]),
@@ -2542,7 +2556,7 @@ def stock_locations(user):
     with get_connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT e.emplacement, e.numero_chariot::text, e.id_unique, e.quantite,
+            SELECT e.emplacement, e.emplacement_bloque, e.numero_chariot::text, e.id_unique, e.quantite,
                    e.date_entree, e.operateur_entree, e.date_impression, e.operateur_impression,
                    e.description_statut, a.projet, a.reference, a.version, a.coiffe, a.ligne, a.designation
             FROM etiquettes_unites e
@@ -3164,6 +3178,38 @@ def assign_label_location(user, id_unique):
             raise
         return occupied_stock_location(location)
     return jsonify({"emplacement": location})
+
+
+@app.patch("/api/admin/labels/<id_unique>/location-block")
+@require_admin
+def set_label_location_block(user, id_unique):
+    data = request.get_json(silent=True) or {}
+    blocked = data.get("blocked")
+    if not isinstance(blocked, bool):
+        return jsonify({"error": "Indiquez si l’emplacement doit être bloqué."}), 400
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE etiquettes_unites SET emplacement_bloque = %s
+            WHERE id_unique = %s AND statut = 'EN_STOCK' AND emplacement IS NOT NULL
+            RETURNING id, emplacement
+            """,
+            (blocked, id_unique),
+        )
+        label = cur.fetchone()
+        if not label:
+            return jsonify({"error": "L’emplacement n’est plus occupé. Actualisez la page."}), 409
+        action = "BLOCAGE_EMPLACEMENT" if blocked else "DEBLOCAGE_EMPLACEMENT"
+        message = f"Emplacement {label['emplacement']} {'bloqué' if blocked else 'débloqué'}"
+        cur.execute(
+            """
+            INSERT INTO mouvements_logs (etiquette_id, id_unique, type_action, message, operateur)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (label["id"], id_unique, action, message, user["nom_complet"]),
+        )
+    return jsonify({"emplacement": label["emplacement"], "blocked": blocked, "message": message})
 
 
 @app.get("/api/admin/logins")

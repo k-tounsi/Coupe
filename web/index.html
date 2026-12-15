@@ -14,7 +14,7 @@
     <link rel="icon" type="image/png" href="/sage-favicon.png" />
     <link rel="apple-touch-icon" href="/sage-favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=controle-emplacements" />
+    <link rel="stylesheet" href="/styles.css?v=blocage-emplacements" />
   </head>
   <body>
     <main id="login-screen" class="login-screen">
@@ -302,7 +302,7 @@
                   <div id="scan-location-step" hidden>
                     <label for="scan-location-input">Emplacement</label>
                     <input id="scan-location-input" name="emplacement" type="text" maxlength="120"
-                           autocomplete="off" spellcheck="false" placeholder="Ex. B12"
+                           autocomplete="off" spellcheck="false" placeholder="Ex. U1-C-B1 ou U2-I-C4"
                            aria-describedby="scan-feedback" disabled />
                     <button id="scan-location-cancel" type="button" class="secondary">Annuler l’entrée</button>
                   </div>
@@ -593,11 +593,18 @@
           <button type="button" class="secondary locations-back" data-open-section="dashboard">← Tableau de bord</button>
           <div id="locations-summary" class="locations-summary" aria-label="Occupation des emplacements">
             <article><span>Emplacements du plan</span><strong id="location-total-count">520</strong></article>
-            <article class="locations-free"><span>Libres</span><strong id="location-free-count">—</strong></article>
-            <article class="locations-occupied"><span>Occupés</span><strong id="location-occupied-count">—</strong></article>
+            <article class="locations-free"><span>Libres</span><div class="locations-count-line"><strong id="location-free-count">—</strong><small id="location-free-percent">—</small></div></article>
+            <article class="locations-occupied"><span>Occupés</span><div class="locations-count-line"><strong id="location-occupied-count">—</strong><small id="location-occupied-percent">—</small></div></article>
           </div>
           <article class="locations-panel">
             <div class="locations-toolbar">
+              <label>Usine
+                <select id="location-factory">
+                  <option value="all">Toutes les usines</option>
+                  <option value="U1">Usine 1</option>
+                  <option value="U2">Usine 2</option>
+                </select>
+              </label>
               <label>Rechercher
                 <input id="location-search" type="search" autocomplete="off" placeholder="Emplacement, chariot, référence…" />
               </label>
@@ -606,9 +613,12 @@
                   <option value="">Tous</option>
                   <option value="free">Libres</option>
                   <option value="occupied">Occupés</option>
+                  <option value="complete">Complets</option>
+                  <option value="incomplete">Incomplets</option>
                 </select>
               </label>
               <button id="location-refresh" class="secondary" type="button">Actualiser</button>
+              <button id="location-demo" class="secondary" type="button" aria-pressed="false">Voir une démonstration</button>
             </div>
             <form id="location-dimensions" class="locations-toolbar">
               <label>Nombre de colonnes (A–Z)<input id="location-column-count" type="number" inputmode="numeric" min="1" max="26" step="1" required value="26" /></label>
@@ -625,6 +635,7 @@
             <div id="location-grid-wrap" class="locations-grid-wrap" tabindex="0" role="region" aria-label="Grille de A à Z, lignes 1 à 20" hidden>
               <table id="location-grid" class="locations-grid" aria-label="Plan des emplacements"></table>
             </div>
+            <div id="location-results" class="location-results" hidden></div>
             <p id="location-unassigned" class="locations-note" hidden></p>
             <section id="location-outside" class="locations-outside" hidden>
               <h2>Emplacements hors grille</h2>
@@ -983,6 +994,7 @@
         <form method="dialog"><button type="submit" class="secondary" autofocus>Fermer</button></form>
       </header>
       <p id="location-detail-summary" class="stock-detail-summary" role="status"></p>
+      <button id="location-block-toggle" type="button" class="secondary" hidden></button>
       <div id="location-detail-table" class="table-wrap stock-detail-table" hidden tabindex="0" role="region" aria-label="Étiquettes de l’emplacement">
         <table>
           <thead>
@@ -1144,6 +1156,6 @@
 
     <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
     <script src="/sweetalert2.all.min.js"></script>
-    <script src="/app.js?v=chariot-obligatoire"></script>
+    <script src="/app.js?v=alerte-blocage-premier-plan"></script>
   </body>
 </html>

@@ -2,7 +2,6 @@ const loginScreen = document.querySelector("#login-screen");
 const appShell = document.querySelector("#app-shell");
 const loginForm = document.querySelector("#login-form");
 const barcodeLoginForm = document.querySelector("#barcode-login-form");
-const toast = document.querySelector("#toast");
 let token = localStorage.getItem("tc_token");
 let currentUser = null;
 let printerModelName = "Kyocera 1060";
@@ -19,7 +18,7 @@ let detailPage = 1;
 const DETAIL_PAGE_SIZE = 8;
 const IDLE_DELAY = 5000;
 const SESSION_PRINTER_KEY = "tc_session_printer_id";
-const STOCK_LOCATION_FORMAT_ERROR = "Emplacement invalide. Utilisez une lettre de A à Z suivie d’un numéro de ligne positif, par exemple B12.";
+const STOCK_LOCATION_FORMAT_ERROR = "Emplacement invalide. Format attendu : U1-C-B1 ou U2-I-C4 (usine 1 ou 2, C complet ou I incomplet).";
 const IDLE_FILTER_EVENTS = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
 const sectionRoutes = {
   dashboard: "/",
@@ -52,16 +51,42 @@ async function api(path, options = {}) {
   return body;
 }
 
+function showAlert(message, icon = "info") {
+  return Swal.fire({
+    icon,
+    text: String(message),
+    confirmButtonText: "D’accord",
+    confirmButtonColor: "#15803d",
+  });
+}
+
 function showToast(message) {
-  toast.textContent = message;
-  toast.classList.add("show");
-  window.setTimeout(() => toast.classList.remove("show"), 2600);
+  const text = String(message);
+  const icon = /erreur|échec|impossible|indisponible|introuvable|aucun|invalide|refusé|échoué/i.test(text)
+    ? "error" : "success";
+  return showAlert(text, icon);
+}
+
+async function confirmAction(message) {
+  const result = await Swal.fire({
+    icon: "warning",
+    text: message,
+    showCancelButton: true,
+    confirmButtonText: "Confirmer",
+    cancelButtonText: "Annuler",
+    confirmButtonColor: "#b91c1c",
+  });
+  return result.isConfirmed;
 }
 
 function escapeHtml(value) {
   const node = document.createElement("div");
   node.textContent = value == null ? "" : String(value);
   return node.innerHTML;
+}
+
+function escapeAttribute(value) {
+  return escapeHtml(value).replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
 function setSection(section) {
@@ -108,7 +133,7 @@ function setSection(section) {
     restoreLocationDimensions();
     renderLocations();
     loadLocations();
-    startStockRefresh(loadLocations);
+    startStockRefresh(loadLocations, 10000);
   } else {
     stopStockRefresh();
   }
@@ -155,7 +180,7 @@ loginForm.addEventListener("submit", async (event) => {
     });
     completeLogin(result);
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -170,7 +195,7 @@ barcodeLoginForm.addEventListener("submit", async (event) => {
     completeLogin(result);
   } catch (error) {
     barcodeLoginForm.elements.barcode.select();
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -197,7 +222,7 @@ async function initializeApp() {
     currentUser = await api("/api/me");
   } catch (error) {
     logout();
-    showToast(error.message);
+    showAlert(error.message, "error");
     return;
   }
 
@@ -275,7 +300,7 @@ async function loadDashboard(line = "") {
     renderDashboard();
   } catch (error) {
     if (requestId !== dashboardRequestId) return;
-    showToast(error.message);
+    showAlert(error.message, "error");
     const message = document.querySelector("#dashboard-error");
     message.textContent = `Actualisation impossible : ${error.message}. Les données affichées peuvent être anciennes.`;
     message.hidden = false;
@@ -760,7 +785,10 @@ document.querySelector(".stock-board-table").addEventListener("click", async (ev
     labels.innerHTML = renderStockDetailRows(rows, { editable: true });
     table.hidden = false;
   } catch (error) {
-    if (!controller.signal.aborted && dialog.open) summary.textContent = `Chargement impossible. ${error.message}`;
+    if (!controller.signal.aborted && dialog.open) {
+      summary.textContent = `Chargement impossible. ${error.message}`;
+      showAlert(error.message, "error");
+    }
   }
 });
 
@@ -778,6 +806,7 @@ document.querySelector("#stock-cell-labels").addEventListener("submit", async (e
   input.removeAttribute("aria-invalid");
   if (!cart && !locationPosition(input.value)) {
     feedback.textContent = STOCK_LOCATION_FORMAT_ERROR;
+    showAlert(STOCK_LOCATION_FORMAT_ERROR, "error");
     input.setAttribute("aria-invalid", "true");
     input.focus();
     input.select();
@@ -796,6 +825,7 @@ document.querySelector("#stock-cell-labels").addEventListener("submit", async (e
     cell.focus({ preventScroll: true });
   } catch (error) {
     feedback.textContent = error.message;
+    showAlert(error.message, "error");
     input.setAttribute("aria-invalid", "true");
     input.focus();
     input.select();
@@ -867,9 +897,11 @@ function fitDashboardTable() {
 
 window.addEventListener("resize", fitDashboardTable);
 
-function startStockRefresh(refresh) {
+function startStockRefresh(refresh, fallbackInterval = 30000) {
   stopStockRefresh();
-  stockRefreshTimer = window.setInterval(refresh, 30000);
+  stockRefreshTimer = window.setInterval(() => {
+    if (!document.hidden) refresh();
+  }, fallbackInterval);
   stockEventsController = new AbortController();
   listenForStockChanges(stockEventsController.signal, refresh);
 }
@@ -898,9 +930,10 @@ async function listenForStockChanges(signal, refresh) {
         while (!signal.aborted) {
           const { value, done } = await reader.read();
           if (done || signal.aborted) break;
-          const frames = (pending + decoder.decode(value, { stream: true })).split("\n\n");
+          const frames = (pending + decoder.decode(value, { stream: true }))
+            .replaceAll("\r\n", "\n").split("\n\n");
           pending = frames.pop();
-          if (frames.includes("data: stock")) refresh();
+          if (frames.some((frame) => frame.split("\n").includes("data: stock"))) refresh();
         }
       } finally {
         reader.releaseLock();
@@ -912,19 +945,26 @@ async function listenForStockChanges(signal, refresh) {
   }
 }
 
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !locationsSection.hidden && !locationDemoActive) loadLocations();
+});
+
 const locationPageSize = { columns: 26, rows: 20 };
 let locationDimensions = { ...locationPageSize };
 let locationRowOffset = 0;
 const locationsSection = document.querySelector("#locations-section");
 const locationGrid = document.querySelector("#location-grid");
 const locationGridWrap = document.querySelector("#location-grid-wrap");
+const locationResults = document.querySelector("#location-results");
 const locationSearch = document.querySelector("#location-search");
+const locationFactory = document.querySelector("#location-factory");
 const locationFilter = document.querySelector("#location-filter");
 const locationColumnCount = document.querySelector("#location-column-count");
 const locationRowCount = document.querySelector("#location-row-count");
 const locationResetSize = document.querySelector("#location-reset-size");
 const locationPagination = document.querySelector("#location-pagination");
 const locationFeedback = document.querySelector("#location-feedback");
+const locationDemoButton = document.querySelector("#location-demo");
 const locationOutside = document.querySelector("#location-outside");
 const locationDialog = document.querySelector("#location-detail-dialog");
 let occupiedLocations = new Map();
@@ -932,6 +972,52 @@ let activeLocation = null;
 let locationsAvailable = false;
 let locationsError = "";
 let locationsRequestId = 0;
+let locationDemoActive = false;
+let lastLocationsSnapshot = "";
+const locationSectionSearches = new Map();
+
+function demoLocationRows() {
+  const rows = [];
+  for (let factory = 1; factory <= 2; factory++) {
+    for (let column = 0; column < 26; column++) {
+      for (let number = 1; number <= 20; number++) {
+        const seed = factory * 101 + column * 37 + number * 19;
+        if (seed % 11 < 3) continue;
+        const state = seed % 5 < 3 ? "C" : "I";
+        const place = `${String.fromCharCode(65 + column)}${number}`;
+        rows.push({
+          emplacement: `U${factory}-${state}-${place}`,
+          numero_chariot: String(10000 + seed),
+          id_unique: `DEMO-U${factory}-${place}`,
+          reference: `REF-${String(seed % 97).padStart(3, "0")}`,
+          projet: `Projet démo ${factory}`,
+          ligne: `Ligne ${number}`,
+          designation: "Donnée de démonstration",
+          quantite: 10 + seed % 40,
+          description_statut: state === "C" ? "Complet" : "Incomplet",
+        });
+      }
+    }
+  }
+  return rows;
+}
+
+function showDemoLocations() {
+  locationsRequestId++;
+  locationDemoActive = true;
+  lastLocationsSnapshot = "";
+  locationDemoButton.setAttribute("aria-pressed", "true");
+  locationDemoButton.textContent = "Revenir aux données réelles";
+  occupiedLocations = new Map(demoLocationRows().map((row) => {
+    const position = locationPosition(row.emplacement);
+    return [`${position.factory}-${position.place}`, [row]];
+  }));
+  locationsAvailable = true;
+  locationsError = "";
+  document.querySelector("#location-unassigned").hidden = true;
+  renderLocations();
+  if (locationDialog.open) renderLocationDetail();
+}
 
 function locationDimensionsKey() {
   return `tc_location_dimensions_${currentUser.id}`;
@@ -974,11 +1060,12 @@ function saveLocationDimensions() {
 
 function locationPosition(value) {
   const code = value.trim().toUpperCase();
-  const match = code.length <= 120 ? /^([A-Z])[ -]?([0-9]+)$/.exec(code) : null;
+  const match = code.length <= 120 ? /^U([12])-([CI])-([A-Z])([0-9]+)$/.exec(code) : null;
   if (!match) return null;
-  const row = Number(match[2]);
+  const row = Number(match[4]);
   if (!Number.isSafeInteger(row) || row < 1) return null;
-  return { row, column: match[1].charCodeAt(0) - 64, key: match[1] + row };
+  const place = match[3] + row;
+  return { row, column: match[3].charCodeAt(0) - 64, key: `U${match[1]}-${match[2]}-${place}`, factory: `U${match[1]}`, state: match[2], place };
 }
 
 function locationInPlan(position) {
@@ -991,16 +1078,45 @@ function locationMatchesSearch(key, stock, query, queryKey) {
       .some((value) => String(value ?? "").toUpperCase().includes(query)));
 }
 
+function applyLocationSectionSearch(group) {
+  const query = group.querySelector(".location-section-search").value.trim().toUpperCase();
+  let visible = 0;
+  for (const button of group.querySelectorAll(".location-slot")) {
+    button.hidden = Boolean(query) && !button.dataset.search.includes(query);
+    if (!button.hidden) visible++;
+  }
+  group.querySelector("h3 span").textContent = visible;
+  group.querySelector(".locations-empty").hidden = visible > 0;
+}
+
+locationResults.addEventListener("input", (event) => {
+  const input = event.target.closest(".location-section-search");
+  if (!input) return;
+  locationSectionSearches.set(input.dataset.searchKey, input.value);
+  applyLocationSectionSearch(input.closest(".location-results-group"));
+});
+
 async function loadLocations() {
+  if (locationDemoActive) return;
   if (locationsSection.hidden || currentUser?.role !== "Administrateur") return;
   const requestId = ++locationsRequestId;
   const user = currentUser;
   try {
     const result = await api("/api/admin/locations", { cache: "no-store" });
     if (locationsSection.hidden || requestId !== locationsRequestId || currentUser !== user) return;
+    const snapshot = JSON.stringify([result.occupied, result.unassigned]);
+    if (locationsAvailable && snapshot === lastLocationsSnapshot) {
+      if (locationsError) {
+        locationsError = "";
+        renderLocations();
+      }
+      return;
+    }
+    lastLocationsSnapshot = snapshot;
     occupiedLocations = new Map();
     for (const row of result.occupied) {
-      const key = locationPosition(row.emplacement)?.key ?? row.emplacement;
+      const position = locationPosition(row.emplacement);
+      const key = position ? `${position.factory}-${position.place}` : row.emplacement;
       if (!occupiedLocations.has(key)) occupiedLocations.set(key, []);
       occupiedLocations.get(key).push(row);
     }
@@ -1014,70 +1130,145 @@ async function loadLocations() {
   } catch (error) {
     if (locationsSection.hidden || requestId !== locationsRequestId || currentUser !== user) return;
     locationsError = `Actualisation impossible. ${error.message}`;
+    showAlert(error.message, "error");
     renderLocations();
   }
 }
 
 function renderLocations() {
+  const focusedSectionSearch = document.activeElement?.classList?.contains("location-section-search")
+    ? { key: document.activeElement.dataset.searchKey, start: document.activeElement.selectionStart } : null;
+  const previousScroll = new Map([...locationResults.querySelectorAll(".location-results-group")]
+    .map((group) => [`${group.closest("[data-plant]")?.dataset.plant}-${group.classList[1]}`,
+      group.querySelector(".location-results-slots")?.scrollTop || 0]));
   const rowCount = Math.min(locationPageSize.rows, locationDimensions.rows - locationRowOffset);
   const columns = Array.from({ length: locationDimensions.columns }, (_, index) => String.fromCharCode(65 + index));
   const rows = Array.from({ length: rowCount }, (_, index) => locationRowOffset + index + 1);
-  const total = BigInt(locationDimensions.columns) * BigInt(locationDimensions.rows);
+  const factory = locationFactory.value;
+  const factories = factory === "all" ? ["U1", "U2"] : [factory];
+  const total = BigInt(locationDimensions.columns) * BigInt(locationDimensions.rows) * BigInt(factories.length);
   document.querySelector("#location-total-count").textContent = total.toLocaleString("fr-FR");
   locationResetSize.hidden = locationDimensions.columns === locationPageSize.columns && locationDimensions.rows === locationPageSize.rows;
   locationFeedback.textContent = locationsError || "Chargement des emplacements…";
   if (!locationsAvailable) return;
   const query = locationSearch.value.trim().toUpperCase();
-  const queryKey = locationPosition(query)?.key;
+  const queryPosition = locationPosition(query);
+  const queryKey = queryPosition ? `${queryPosition.factory}-${queryPosition.place}` : null;
   const filter = locationFilter.value;
   const focusedKey = document.activeElement?.dataset?.locationKey;
   let matchCount = 0;
 
   function renderLocationButton(key, stock) {
     const occupied = stock.length > 0;
-    const state = occupied ? "occupied" : "free";
-    const label = occupied ? "Occupé" : "Libre";
-    const matches = (!filter || filter === state) && locationMatchesSearch(key, stock, query, queryKey);
+    const blocked = stock.some((row) => row.emplacement_bloque);
+    const position = occupied ? locationPosition(stock[0].emplacement) : null;
+    const state = occupied ? (position?.state === "C" ? "complete" : position?.state === "I" ? "incomplete" : "occupied") : "free";
+    const label = { free: "Libre", complete: "Complet", incomplete: "Incomplet", occupied: "Occupé" }[state];
+    const matches = (!filter || filter === state || (filter === "occupied" && occupied)) && locationMatchesSearch(key, stock, query, queryKey);
     if (matches) matchCount++;
-    return `<button type="button" class="location-slot is-${state}${matches ? "" : " is-muted"}"
-      data-location-key="${escapeHtml(key)}" aria-haspopup="dialog" aria-label="${escapeHtml(key)}, ${label}"
-      ${matches ? "" : 'tabindex="-1"'}><strong>${escapeHtml(key)}</strong><small>${label}</small></button>`;
+    const searchable = [key, ...stock.flatMap((row) => [row.emplacement, row.numero_chariot, row.reference, row.id_unique])]
+      .filter(Boolean).join(" ").toUpperCase();
+    return `<button type="button" class="location-slot is-${state}${blocked ? " is-blocked" : ""}${matches ? "" : " is-muted"}"
+      data-location-key="${escapeHtml(key)}" data-search="${escapeAttribute(searchable)}" aria-haspopup="dialog" aria-label="${escapeHtml(key)}, ${blocked ? "Bloqué, " : ""}${label}"
+      ${matches ? "" : 'tabindex="-1"'}><strong>${escapeHtml(key)}</strong><small>${blocked ? "Bloqué · " : ""}${label}</small></button>`;
   }
 
+  const compactResults = factory === "all";
+  locationResults.hidden = !compactResults;
+  if (compactResults) {
+    matchCount = 0;
+    const sections = filter === "free" ? [["free", "Libres"]]
+      : filter === "complete" ? [["complete", "Complets"]]
+      : filter === "incomplete" ? [["incomplete", "Incomplets"]]
+      : [["complete", "Complets"], ["incomplete", "Incomplets"], ["free", "Libres"]];
+    locationResults.innerHTML = factories.map((plant) => {
+      const plantSections = sections.map(([state, title]) => {
+        const keys = state === "free"
+          ? Array.from({ length: locationDimensions.rows }, (_, index) => index + 1)
+            .flatMap((index) => columns.map((letter) => `${plant}-${letter}${index}`))
+          : [...occupiedLocations.keys()].filter((key) => key.startsWith(`${plant}-`));
+        const buttons = keys.flatMap((key) => {
+          const stock = occupiedLocations.get(key) || [];
+          const position = locationPosition(stock[0]?.emplacement || "");
+          const belongs = state === "free" ? !stock.length : position?.state === (state === "complete" ? "C" : "I");
+          return belongs && locationMatchesSearch(key, stock, query, queryKey)
+            ? [renderLocationButton(key, stock)] : [];
+        });
+        const searchKey = `${plant}-${state}`;
+        return `<section class="location-results-group is-${state}">
+          <h3>${title} <span>${buttons.length}</span></h3>
+          <input class="location-section-search" type="search" autocomplete="off"
+            data-search-key="${searchKey}" aria-label="Rechercher dans ${title.toLowerCase()} de l’usine ${plant.slice(1)}"
+            placeholder="Rechercher dans ${title.toLowerCase()}…" value="${escapeAttribute(locationSectionSearches.get(searchKey) || "")}" />
+          <div class="location-results-slots">${buttons.join("")}<p class="locations-empty" hidden>Aucun emplacement correspondant.</p></div>
+        </section>`;
+      });
+      return `<article class="location-factory-panel" data-plant="${plant}" aria-label="Usine ${plant.slice(1)}">
+        <h2>Usine ${plant.slice(1)} <span>${plant}</span></h2>
+        ${plantSections.join("")}
+      </article>`;
+    }).join("");
+    for (const group of locationResults.querySelectorAll(".location-results-group")) {
+      const key = `${group.closest("[data-plant]")?.dataset.plant}-${group.classList[1]}`;
+      applyLocationSectionSearch(group);
+      group.querySelector(".location-results-slots").scrollTop = previousScroll.get(key) || 0;
+    }
+    if (focusedSectionSearch) {
+      const input = [...locationResults.querySelectorAll(".location-section-search")]
+        .find((item) => item.dataset.searchKey === focusedSectionSearch.key);
+      input?.focus({ preventScroll: true });
+      input?.setSelectionRange(focusedSectionSearch.start, focusedSectionSearch.start);
+    }
+  }
+  const compactCount = matchCount;
+
   locationGrid.style.setProperty("--location-columns", columns.length);
-  locationGridWrap.setAttribute("aria-label", `Grille de ${columns.length} colonnes et ${rows.length} lignes`);
-  locationGrid.innerHTML = `
+  locationGridWrap.setAttribute("aria-label", `Grille de ${columns.length} colonnes et ${rows.length} lignes pour ${factory === "all" ? "les deux usines" : `l’usine ${factory.slice(1)}`}`);
+  locationGrid.innerHTML = compactResults ? "" : `
     <thead><tr><th scope="col">Ligne</th>${columns.map((letter) => `<th scope="col">${letter}</th>`).join("")}</tr></thead>
-    <tbody>${rows.map((index) => `
+    <tbody>${factories.map((plant) => `
+      <tr class="location-factory-heading"><th colspan="${columns.length + 1}" scope="colgroup">Usine ${plant.slice(1)}</th></tr>
+      ${rows.map((index) => `
       <tr><th scope="row">${index}</th>${columns.map((letter) => {
-        const key = letter + index;
+        const key = `${plant}-${letter}${index}`;
         const stock = occupiedLocations.get(key) || [];
         return `<td>${renderLocationButton(key, stock)}</td>`;
       }).join("")}</tr>
-    `).join("")}</tbody>`;
-  const outside = [...occupiedLocations].filter(([key]) => !locationInPlan(locationPosition(key)));
-  const occupiedCount = occupiedLocations.size - outside.length;
+    `).join("")}`).join("")}</tbody>`;
+  const factoryLocations = [...occupiedLocations].filter(([key]) => factories.some((plant) => key.startsWith(`${plant}-`)));
+  const outside = factoryLocations.filter(([key]) => {
+    const place = key.slice(3);
+    return !/^[A-Z][1-9][0-9]*$/.test(place) || Number(place.slice(1)) > locationDimensions.rows || place.charCodeAt(0) - 64 > locationDimensions.columns;
+  });
+  const occupiedCount = factoryLocations.length - outside.length;
   document.querySelector("#location-free-count").textContent = (total - BigInt(occupiedCount)).toLocaleString("fr-FR");
   document.querySelector("#location-occupied-count").textContent = occupiedCount.toLocaleString("fr-FR");
+  const percentage = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });
+  const occupiedPercent = total > 0n ? occupiedCount / Number(total) * 100 : 0;
+  document.querySelector("#location-free-percent").textContent = `${percentage.format(100 - occupiedPercent)} %`;
+  document.querySelector("#location-occupied-percent").textContent = `${percentage.format(occupiedPercent)} %`;
+  document.querySelector("#location-free-percent").style.setProperty("--percent", `${100 - occupiedPercent}%`);
+  document.querySelector("#location-occupied-percent").style.setProperty("--percent", `${occupiedPercent}%`);
   document.querySelector("#location-outside-list").innerHTML =
     outside.map(([key, stock]) => renderLocationButton(key, stock)).join("");
-  locationOutside.hidden = !outside.length;
-  locationGridWrap.hidden = false;
-  locationPagination.hidden = rows.length === locationDimensions.rows;
+  locationOutside.hidden = compactResults || !outside.length;
+  if (compactResults) matchCount = compactCount;
+  locationGridWrap.hidden = compactResults;
+  locationPagination.hidden = compactResults || rows.length === locationDimensions.rows;
   for (const button of locationPagination.querySelectorAll("[data-location-axis]")) {
     button.disabled = button.dataset.direction === "-1" ? locationRowOffset === 0 : rows.at(-1) >= locationDimensions.rows;
   }
   document.querySelector("#location-range").textContent =
     `Lignes ${rows[0]} à ${rows.at(-1)} sur ${locationDimensions.rows} · Colonnes A à ${columns.at(-1)}`;
-  locationFeedback.textContent = locationsError || (query || filter
-    ? `${matchCount} résultat(s) dans la zone affichée et hors grille.`
-    : "Sélectionnez une case pour voir son détail.");
+  locationFeedback.textContent = locationsError || `${locationDemoActive ? "DÉMONSTRATION · Données statiques · " : ""}` + (query || filter
+    ? `${matchCount} résultat(s) ${compactResults ? "dans toutes les usines" : "dans la zone affichée et hors grille"}.`
+    : `${factory === "all" ? "Toutes les usines" : `Usine ${factory.slice(1)}`} : sélectionnez une case pour voir son détail.`);
   if (focusedKey) focusLocation(focusedKey);
 }
 
 function focusLocation(key) {
   const button = [...locationsSection.querySelectorAll("[data-location-key]")]
-    .find((item) => item.dataset.locationKey === key);
+    .find((item) => item.dataset.locationKey === key && !item.closest("[hidden]"));
   button?.focus({ preventScroll: true });
 }
 
@@ -1087,21 +1278,69 @@ function renderLocationDetail() {
   const contexts = new Set(rows.map((row) => [row.coiffe, row.version, row.projet].filter(Boolean).join(" · ")));
   const context = contexts.size === 1 ? [...contexts][0] : "";
   document.querySelector("#location-detail-context").textContent =
-    rows.length ? ["Occupé", context].filter(Boolean).join(" · ") : "Libre";
+    rows.length ? [rows.some((row) => row.emplacement_bloque) ? "Bloqué" : "Occupé", context].filter(Boolean).join(" · ") : "Libre";
   document.querySelector("#location-detail-summary").textContent =
     rows.length ? stockDetailSummary(rows) : "Aucune étiquette en stock à cet emplacement.";
   document.querySelector("#location-detail-body").innerHTML = renderStockDetailRows(rows);
   document.querySelector("#location-detail-table").hidden = !rows.length;
+  const blockButton = document.querySelector("#location-block-toggle");
+  const blocked = rows.some((row) => row.emplacement_bloque);
+  blockButton.hidden = !rows.length || locationDemoActive || currentUser?.role !== "Administrateur";
+  blockButton.textContent = blocked ? "Débloquer cet emplacement" : "Bloquer cet emplacement";
+  blockButton.classList.toggle("is-blocked", blocked);
+  blockButton.dataset.labelId = rows[0]?.id_unique || "";
+  blockButton.dataset.blocked = String(blocked);
 }
+
+document.querySelector("#location-block-toggle").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const blocked = button.dataset.blocked === "true";
+  const labelId = button.dataset.labelId;
+  const locationKey = activeLocation;
+  locationDialog.close();
+  const reopenDetail = () => {
+    if (locationKey && !locationsSection.hidden && !locationDialog.open) {
+      activeLocation = locationKey;
+      renderLocationDetail();
+      locationDialog.showModal();
+    }
+  };
+  if (!blocked && !await confirmAction("Bloquer cet emplacement ? Le chariot ne pourra pas sortir en couture.")) {
+    reopenDetail();
+    return;
+  }
+  button.disabled = true;
+  try {
+    const result = await api(`/api/admin/labels/${encodeURIComponent(labelId)}/location-block`, {
+      method: "PATCH",
+      body: JSON.stringify({ blocked: !blocked }),
+    });
+    await loadLocations();
+    await showAlert(result.message, "success");
+  } catch (error) {
+    await showAlert(error.message, "error");
+  } finally {
+    button.disabled = false;
+    reopenDetail();
+  }
+});
 
 function clearLocations() {
   locationsRequestId++;
+  locationDemoActive = false;
+  lastLocationsSnapshot = "";
+  locationSectionSearches.clear();
+  locationDemoButton.setAttribute("aria-pressed", "false");
+  locationDemoButton.textContent = "Voir une démonstration";
   occupiedLocations.clear();
   locationsAvailable = false;
   locationsError = "";
   locationDialog.close();
   locationGrid.replaceChildren();
   locationGridWrap.hidden = true;
+  locationResults.hidden = true;
+  locationResults.replaceChildren();
+  document.querySelector("#location-block-toggle").hidden = true;
   locationOutside.hidden = true;
   document.querySelector("#location-outside-list").replaceChildren();
   document.querySelector("#location-detail-body").replaceChildren();
@@ -1109,8 +1348,13 @@ function clearLocations() {
   locationPagination.hidden = true;
   document.querySelector("#location-free-count").textContent = "—";
   document.querySelector("#location-occupied-count").textContent = "—";
+  document.querySelector("#location-free-percent").textContent = "—";
+  document.querySelector("#location-occupied-percent").textContent = "—";
+  document.querySelector("#location-free-percent").style.setProperty("--percent", "0%");
+  document.querySelector("#location-occupied-percent").style.setProperty("--percent", "0%");
   locationSearch.value = "";
   locationFilter.value = "";
+  locationFactory.value = "all";
   locationDimensions = { ...locationPageSize };
   locationRowOffset = 0;
   locationColumnCount.value = locationDimensions.columns;
@@ -1118,15 +1362,38 @@ function clearLocations() {
   renderLocations();
 }
 
-document.querySelector("#location-refresh").addEventListener("click", loadLocations);
+document.querySelector("#location-refresh").addEventListener("click", () => {
+  if (locationDemoActive) showDemoLocations();
+  else loadLocations();
+});
+locationDemoButton.addEventListener("click", () => {
+  if (locationDemoActive) {
+    locationDemoActive = false;
+    locationDemoButton.setAttribute("aria-pressed", "false");
+    locationDemoButton.textContent = "Voir une démonstration";
+    locationsAvailable = false;
+    occupiedLocations.clear();
+    locationResults.hidden = true;
+    locationGridWrap.hidden = true;
+    locationFeedback.textContent = "Chargement des emplacements réels…";
+    loadLocations();
+  } else {
+    showDemoLocations();
+  }
+});
 locationSearch.addEventListener("input", () => {
   const query = locationSearch.value.trim().toUpperCase();
   let target = locationPosition(query);
+  if (target) {
+    if (locationFactory.value !== "all") locationFactory.value = target.factory;
+    target = { ...target, key: `${target.factory}-${target.place}` };
+  }
   if (query && !target && locationFilter.value !== "free") {
     for (const [key, stock] of occupiedLocations) {
-      const position = locationPosition(key);
+      if (locationFactory.value !== "all" && !key.startsWith(`${locationFactory.value}-`)) continue;
+      const position = locationPosition(`${key.slice(0, 2)}-C-${key.slice(3)}`);
       if (locationInPlan(position) && locationMatchesSearch(key, stock, query)) {
-        target = position;
+        target = { ...position, key };
         break;
       }
     }
@@ -1137,11 +1404,15 @@ locationSearch.addEventListener("input", () => {
   }
   renderLocations();
   if (locationInPlan(target)) {
-    [...locationGrid.querySelectorAll("[data-location-key]")].find((button) => button.dataset.locationKey === target.key)
+    [...locationsSection.querySelectorAll("[data-location-key]")].find((button) => button.dataset.locationKey === target.key && !button.closest("[hidden]"))
       ?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 });
 locationFilter.addEventListener("change", renderLocations);
+locationFactory.addEventListener("change", () => {
+  locationRowOffset = 0;
+  renderLocations();
+});
 document.querySelector("#location-dimensions").addEventListener("submit", (event) => {
   event.preventDefault();
   saveLocationDimensions();
@@ -1203,7 +1474,7 @@ document.querySelector("#export-dashboard-ppt").addEventListener("click", async 
     URL.revokeObjectURL(url);
     showToast("Rapport PowerPoint généré");
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   } finally {
     button.disabled = false;
     button.textContent = "Exporter rapport PowerPoint";
@@ -1270,6 +1541,7 @@ let lastChariot = "";
 function setReferenceFeedback(message = "") {
   referenceFeedback.textContent = message;
   referenceFeedback.hidden = !message;
+  if (message) showAlert(message, "error");
 }
 
 function selectPrintArticle(article) {
@@ -1427,7 +1699,7 @@ async function loadPrintedLabels() {
       </tr>
     `).join("") || '<tr><td colspan="12">Aucune étiquette imprimée.</td></tr>';
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 }
 
@@ -1443,7 +1715,7 @@ async function runPrintRequest(action) {
   try {
     await action();
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   } finally {
     printPending = false;
     printSubmit.disabled = false;
@@ -1512,7 +1784,7 @@ async function reprintLabel(labelId) {
     await downloadLabelPdf(response, `duplicata-${labelId}`);
     showToast("Duplicata A5 généré — à imprimer avec le pilote sélectionné");
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 }
 
@@ -1610,7 +1882,7 @@ async function printLabels() {
     if (formMatchesRequest()) resetPrintForm();
     loadPrintedLabels();
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 }
 
@@ -1647,7 +1919,7 @@ async function loadPrinterConfigForConfirmation() {
     }
     return { ...config, direct };
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
     return null;
   }
 }
@@ -1777,6 +2049,7 @@ document.querySelector("#scan-entry-status").addEventListener("change", () => {
 });
 
 function setScanFeedback(type, message) {
+  if (type === "success" || type === "error") showAlert(message, type);
   scanFeedback.className = `scan-feedback ${type}`;
   scanFeedback.textContent = message;
   const submitButton = document.querySelector(".scan-submit");
@@ -2040,6 +2313,7 @@ async function loadScanHistory() {
         search !== document.querySelector("#scan-history-search").value.trim()) return;
     tbody.innerHTML = `<tr><td colspan="10" class="scan-history-empty">${escapeHtml(error.message)}</td></tr>`;
     document.querySelector("#scan-history-count").textContent = "Erreur";
+    showAlert(error.message, "error");
   }
 }
 
@@ -2060,7 +2334,7 @@ document.querySelector("#download-status-template")?.addEventListener("click", a
     link.click();
     URL.revokeObjectURL(url);
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -2076,7 +2350,7 @@ document.querySelector("#status-import-form")?.addEventListener("submit", async 
     showToast(`${result.updated} statut(s) importé(s)${result.notFound?.length ? ` — ${result.notFound.length} ID inconnu(s)` : ""}`);
     await loadScanHistory();
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -2228,7 +2502,6 @@ async function changeProcessingStatus(code, status, description) {
   } catch (error) {
     setScanFeedback("error", error.message);
     document.querySelector("#scanner-status-text").textContent = error.message;
-    showToast(error.message);
     document.querySelector("#entry-status-feedback").textContent = error.message;
     return false;
   }
@@ -2462,7 +2735,7 @@ async function loadLogs() {
       if (count) count.textContent = `${rows.length} transaction${rows.length > 1 ? "s" : ""}`;
     }
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 }
 
@@ -2516,7 +2789,7 @@ async function loadPrinterConfig() {
     printerModelName = config.model || "Kyocera 1060";
     updatePrinterConfigState(config);
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 }
 
@@ -2575,7 +2848,7 @@ document.querySelector("#printer-config-form").addEventListener("submit", async 
       ? `Impression directe ${printerModelName} activée`
       : "Configuration imprimante enregistrée");
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -2615,7 +2888,7 @@ async function testRolePrinter(role) {
   } catch (error) {
     status.className = "printer-test-status error";
     status.textContent = "Échec";
-    showToast(error.message);
+    showAlert(error.message, "error");
     document.querySelector("#printer-test-role-dialog")?.close();
   }
 }
@@ -2647,7 +2920,7 @@ document.querySelector("#printer-print-test").addEventListener("click", async ()
     await downloadLabelPdf(response, "test-kyocera-a5");
     showToast("Test A5 téléchargé — aucune impression réseau envoyée");
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -2684,7 +2957,7 @@ async function loadReferentiel() {
     `).join("") || '<tr><td colspan="10">Aucune référence configurée.</td></tr>';
     filterReferentielRows(search.value);
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 
   function filterReferentielRows(searchValue = "") {
@@ -2728,7 +3001,7 @@ async function loadReferentiel() {
   document.querySelector("#referentiel-delete-selected").addEventListener("click", async () => {
     const ids = [...document.querySelectorAll("[data-referentiel-select]:checked")]
       .map((box) => Number(box.dataset.referentielSelect));
-    if (!window.confirm(`Supprimer ${ids.length} référence(s) sélectionnée(s) ?`)) return;
+    if (!await confirmAction(`Supprimer ${ids.length} référence(s) sélectionnée(s) ?`)) return;
     try {
       const result = await api("/api/admin/referentiel/delete", {
         method: "POST",
@@ -2737,7 +3010,7 @@ async function loadReferentiel() {
       showToast(`${result.deleted} référence(s) supprimée(s)`);
       loadReferentiel();
     } catch (error) {
-      showToast(error.message);
+      showAlert(error.message, "error");
     }
   });
 
@@ -2754,13 +3027,13 @@ async function loadReferentiel() {
       document.querySelector("#referentiel-edit-dialog").showModal();
     }
     if (deleteButton) {
-      if (!window.confirm("Supprimer définitivement cette référence ?")) return;
+      if (!await confirmAction("Supprimer définitivement cette référence ?")) return;
       try {
         await api(`/api/admin/referentiel/${deleteButton.dataset.referentielDelete}`, { method: "DELETE" });
         showToast("Référence supprimée");
         loadReferentiel();
       } catch (error) {
-        showToast(error.message);
+        showAlert(error.message, "error");
       }
     }
   });
@@ -2783,7 +3056,7 @@ async function loadReferentiel() {
       showToast("Référence modifiée");
       loadReferentiel();
     } catch (error) {
-      showToast(error.message);
+      showAlert(error.message, "error");
     }
   });
 }
@@ -2820,7 +3093,7 @@ async function loadUsers() {
       </tr>
     `).join("") || '<tr><td colspan="4">Aucun utilisateur créé.</td></tr>';
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 }
 
@@ -2842,8 +3115,16 @@ document.querySelector("#users-list").addEventListener("click", async (event) =>
       showToast(`Rôle de ${matricule} mis à jour`);
       await loadUsers();
     } else if (action === "password") {
-      const password = window.prompt(`Nouveau mot de passe pour ${matricule} (6 caractères minimum) :`);
-      if (password === null) return;
+      const { value: password, isConfirmed } = await Swal.fire({
+        title: `Nouveau mot de passe pour ${matricule}`,
+        input: "password",
+        inputLabel: "6 caractères minimum",
+        inputValidator: (value) => value?.length >= 6 ? undefined : "Saisissez au moins 6 caractères.",
+        showCancelButton: true,
+        confirmButtonText: "Enregistrer",
+        cancelButtonText: "Annuler",
+      });
+      if (!isConfirmed) return;
       await api(`/api/admin/users/${userId}/password`, {
         method: "POST",
         body: JSON.stringify({ password }),
@@ -2866,13 +3147,13 @@ document.querySelector("#users-list").addEventListener("click", async (event) =>
       URL.revokeObjectURL(url);
       showToast(`Code-barres de ${matricule} généré`);
     } else if (action === "delete") {
-      if (!window.confirm(`Supprimer définitivement le compte ${matricule} ?`)) return;
+      if (!await confirmAction(`Supprimer définitivement le compte ${matricule} ?`)) return;
       await api(`/api/admin/users/${userId}`, { method: "DELETE" });
       showToast(`Compte ${matricule} supprimé`);
       await loadUsers();
     }
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -2909,7 +3190,7 @@ document.querySelector("#user-form").addEventListener("submit", async (event) =>
     showToast("Utilisateur créé");
     await loadUsers();
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -2925,7 +3206,7 @@ document.querySelector("#import-form").addEventListener("submit", async (event) 
     showToast(`${result.imported} ligne(s) importée(s) — ${result.labelsGenerated || 0} étiquette(s) générée(s)`);
     await loadReferentiel();
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -2949,7 +3230,7 @@ async function downloadReferentiel(event) {
     link.click();
     URL.revokeObjectURL(url);
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 }
 
@@ -2968,7 +3249,7 @@ document.querySelector("#adjustment-form").addEventListener("submit", async (eve
     event.currentTarget.reset();
     showToast("Ajustement enregistré");
   } catch (error) {
-    showToast(error.message);
+    showAlert(error.message, "error");
   }
 });
 
@@ -2976,6 +3257,7 @@ let ecopackActiveSession = null;
 let ecopackAutoScanTimer = null;
 
 function setEcopackFeedback(type, message) {
+  if (type === "success" || type === "error") showAlert(message, type);
   const feedback = document.querySelector("#ecopack-scan-feedback");
   feedback.className = `ecopack-feedback ${type}`;
   feedback.textContent = message;
@@ -3012,6 +3294,7 @@ async function loadEcopackHistory() {
     }).join("");
   } catch (error) {
     tbody.innerHTML = `<tr><td colspan="8" class="ecopack-empty">${escapeHtml(error.message)}</td></tr>`;
+    showAlert(error.message, "error");
   }
 }
 
@@ -3097,6 +3380,7 @@ document.querySelector("#ecopack-create-form").addEventListener("submit", async 
     ecopackActiveSession = session;
     await loadEcopackSession(session.id);
     await loadEcopackHistory();
+    showAlert("Lot écopack créé.", "success");
   } catch (error) {
     setEcopackFeedback("error", error.message);
   }
@@ -3147,7 +3431,7 @@ document.querySelector("#ecopack-scan-input").addEventListener("input", (event) 
 
 document.querySelector("#ecopack-close-session").addEventListener("click", async () => {
   if (!ecopackActiveSession) return;
-  if (!window.confirm("Clôturer ce lot écopack ?")) return;
+  if (!await confirmAction("Clôturer ce lot écopack ?")) return;
   try {
     const result = await api(`/api/ecopacks/sessions/${ecopackActiveSession.id}/close`, {
       method: "POST",
