@@ -1,8 +1,8 @@
-const CACHE_NAME = "stock-decoupe-alerte-blocage-premier-plan";
+const CACHE_NAME = "stock-decoupe-demo-masquee";
 const APP_SHELL = [
   "/",
   "/index.html",
-  "/styles.css?v=blocage-emplacements",
+  "/styles.css?v=demo-masquee",
   "/app.js?v=alerte-blocage-premier-plan",
   "/sweetalert2.all.min.js",
   "/sage-logo.png",
