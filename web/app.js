@@ -1232,6 +1232,18 @@ const printForm = document.querySelector("#print-form");
 const referenceInput = printForm.elements.reference;
 const chariotInput = printForm.elements.chariot;
 const quantityInput = printForm.elements.quantity;
+quantityInput.addEventListener("invalid", (event) => {
+  event.preventDefault();
+  if (Swal.isVisible()) return;
+  Swal.fire({
+    icon: "warning",
+    title: "Quantité obligatoire",
+    text: "Saisissez une quantité entière de 1 à 400.",
+    confirmButtonText: "D’accord",
+    confirmButtonColor: "#15803d",
+    returnFocus: false
+  }).then(() => quantityInput.focus());
+});
 const articleChoice = printForm.elements.articleChoice;
 const choiceField = document.querySelector("#reference-choice");
 const referenceFeedback = document.querySelector("#reference-feedback");
@@ -1344,7 +1356,7 @@ chariotInput.addEventListener("input", () => {
   else chariotInput.value = lastChariot;
 });
 quantityInput.addEventListener("input", () => {
-  quantityInput.setCustomValidity(quantityInput.validity.rangeOverflow ? "La quantité totale ne peut pas dépasser 500." : "");
+  quantityInput.setCustomValidity(quantityInput.validity.rangeOverflow ? "La quantité totale ne peut pas dépasser 400." : "");
   previewLabels();
 });
 
@@ -1493,8 +1505,8 @@ async function reprintLabel(labelId) {
 }
 
 function previewLabels() {
-  if (!selectedArticle || !quantityInput.checkValidity()) {
-    showPrintStatus("En attente", selectedArticle ? "Saisissez une quantité entière de 1 à 500." : "Scannez une référence pour commencer.");
+  if (!selectedArticle || !quantityInput.validity.valid) {
+    showPrintStatus("En attente", selectedArticle ? "Saisissez une quantité entière de 1 à 400." : "Scannez une référence pour commencer.");
     return;
   }
   const cstd = selectedArticle.conditionnement_std;

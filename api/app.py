@@ -750,9 +750,9 @@ def parse_print_quantity(value):
     elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
         quantity = int(value)
     else:
-        raise ValueError("La quantité totale doit être un entier de 1 à 500.")
-    if not 1 <= quantity <= 500:
-        raise ValueError("La quantité totale doit être un entier de 1 à 500.")
+        raise ValueError("La quantité totale doit être un entier de 1 à 400.")
+    if not 1 <= quantity <= 400:
+        raise ValueError("La quantité totale doit être un entier de 1 à 400.")
     return quantity
 
 
