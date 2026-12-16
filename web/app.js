@@ -1170,7 +1170,7 @@ function renderLocations() {
       .filter(Boolean).join(" ").toUpperCase();
     return `<button type="button" class="location-slot is-${state}${blocked ? " is-blocked" : ""}${matches ? "" : " is-muted"}"
       data-location-key="${escapeHtml(key)}" data-search="${escapeAttribute(searchable)}" aria-haspopup="dialog" aria-label="${escapeHtml(key)}, ${blocked ? "Bloqué, " : ""}${label}"
-      ${matches ? "" : 'tabindex="-1"'}><strong>${escapeHtml(key)}</strong><small>${blocked ? "Bloqué · " : ""}${label}</small></button>`;
+      ${matches ? "" : 'tabindex="-1"'}><strong>${escapeHtml(key)}</strong><small>${label}</small></button>`;
   }
 
   const compactResults = factory === "all";

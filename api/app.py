@@ -1776,6 +1776,29 @@ def blocked_stock_location(location):
     return jsonify({"error": f"L’emplacement {location} est bloqué. Scannez un autre emplacement."}), 409
 
 
+def validate_stock_location_status(cur, location, status, exclude_id=None):
+    factory, kind, place = location.split("-", 2)
+    expected = {"C": "COMPLET", "I": "INCOMPLET"}[kind]
+    if status != expected:
+        return f"L’emplacement {location} accepte uniquement les chariots {expected.lower()}s."
+    # Serialize assignments to the same physical slot before checking its contents.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{factory}-{place}",))
+    cur.execute(
+        """
+        SELECT 1 FROM etiquettes_unites
+        WHERE statut = 'EN_STOCK'
+          AND UPPER(BTRIM(emplacement)) ~ %s
+          AND COALESCE(etat_traitement, 'EN_COURS') <> %s
+          AND (%s::bigint IS NULL OR id <> %s::bigint)
+        LIMIT 1
+        """,
+        (f"^{factory}-[CI]-{place[0]}0*{place[1:]}$", expected, exclude_id, exclude_id),
+    )
+    if cur.fetchone():
+        return f"L’emplacement {location} contient déjà des chariots d’un autre statut."
+    return None
+
+
 @app.post("/api/scans")
 @require_auth
 def scan(user):
@@ -1834,6 +1857,9 @@ def scan(user):
                 if label["statut"] == "IMPRIMEE":
                     if not location:
                         return jsonify({"locationRequired": True, "message": "Étiquette reconnue. Scannez l’emplacement."})
+                    location_error = validate_stock_location_status(cur, location, processing_status)
+                    if location_error:
+                        return jsonify({"error": location_error}), 409
                     if stock_location_is_blocked(cur, location):
                         return blocked_stock_location(location)
                     cur.execute(
@@ -2935,6 +2961,7 @@ def import_statuses(user):
     }
     updated = 0
     not_found = []
+    rejected = []
     with get_connection() as conn:
         with conn.cursor() as cur:
             for values in rows[1:]:
@@ -2958,7 +2985,7 @@ def import_statuses(user):
 
                 cur.execute(
                     """
-                    SELECT id, etat_traitement
+                    SELECT id, etat_traitement, emplacement, statut
                     FROM etiquettes_unites
                     WHERE id_unique = %s
                     FOR UPDATE
@@ -2969,6 +2996,14 @@ def import_statuses(user):
                 if not label:
                     not_found.append(id_unique)
                     continue
+
+                if label["statut"] == "EN_STOCK" and label["emplacement"]:
+                    location_error = validate_stock_location_status(
+                        cur, label["emplacement"], status, label["id"]
+                    )
+                    if location_error:
+                        rejected.append({"id_unique": id_unique, "error": location_error})
+                        continue
 
                 cur.execute(
                     """
@@ -2999,6 +3034,7 @@ def import_statuses(user):
         "status": "ok",
         "updated": updated,
         "notFound": not_found,
+        "rejected": rejected,
         "received": max(0, len(rows) - 1),
     })
 
@@ -3021,7 +3057,7 @@ def update_processing_status(user, id_unique):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT e.id, e.etat_traitement
+                SELECT e.id, e.etat_traitement, e.emplacement, e.statut
                 FROM etiquettes_unites e
                 WHERE e.id_unique = %s
                 FOR UPDATE
@@ -3031,6 +3067,13 @@ def update_processing_status(user, id_unique):
             label = cur.fetchone()
             if not label:
                 return jsonify({"error": "Étiquette introuvable"}), 404
+
+            if label["statut"] == "EN_STOCK" and label["emplacement"]:
+                location_error = validate_stock_location_status(
+                    cur, label["emplacement"], status, label["id"]
+                )
+                if location_error:
+                    return jsonify({"error": location_error}), 409
 
             cur.execute(
                 """
@@ -3146,6 +3189,16 @@ def assign_label_location(user, id_unique):
         return jsonify({"error": STOCK_LOCATION_FORMAT_ERROR}), 400
 
     with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT etat_traitement FROM etiquettes_unites WHERE id_unique = %s AND statut = 'EN_STOCK' AND emplacement IS NULL FOR UPDATE",
+            (id_unique,),
+        )
+        current_label = cur.fetchone()
+        if not current_label:
+            return jsonify({"error": "L’étiquette a changé. Rouvrez le détail du stock."}), 409
+        location_error = validate_stock_location_status(cur, location, current_label["etat_traitement"])
+        if location_error:
+            return jsonify({"error": location_error}), 409
         if stock_location_is_blocked(cur, location):
             return blocked_stock_location(location)
         cur.execute(

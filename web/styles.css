@@ -2182,7 +2182,6 @@ body.dashboard-immersive:not(.dashboard-menu-open) .stock-board-table tbody tr {
 .location-slot.is-complete { color: #8a370e; background: #ffcb91; border-color: #e89442; }
 .location-slot.is-incomplete { color: #684f00; background: #fff09a; border-color: #dfc447; }
 .location-slot.is-blocked { border: 2px solid #dc2626; box-shadow: inset 0 0 0 1px #fff5f5; }
-.location-slot.is-blocked small { color: #991b1b; font-weight: 800; }
 #location-block-toggle:not([hidden]) { display: inline-block; margin: 0 0 12px; border-color: #b91c1c; color: #b91c1c; }
 #location-block-toggle.is-blocked { border-color: #15803d; color: #166534; }
 .location-slot.is-muted { background: #f3f5f4; border-color: #e2e8e5; color: #647067; }
