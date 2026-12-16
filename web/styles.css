@@ -2129,7 +2129,8 @@ body.dashboard-immersive:not(.dashboard-menu-open) .stock-board-table tbody tr {
 .locations-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
 .locations-toolbar label:first-child { flex: 1 1 220px; max-width: 420px; }
 .locations-toolbar select { min-width: 130px; }
-.locations-panel > .locations-toolbar:not(form) { display: grid; grid-template-columns: minmax(180px, 1.4fr) minmax(180px, 1.2fr) minmax(130px, .7fr) minmax(125px, .65fr) minmax(220px, 1fr); gap: 12px; align-items: end; }
+.locations-panel > .locations-toolbar:not(form) { display: grid; grid-template-columns: minmax(180px, 1.4fr) minmax(180px, 1.2fr) minmax(130px, .7fr) minmax(125px, .65fr); gap: 12px; align-items: end; }
+.locations-panel > .locations-toolbar:not(form) > #location-demo[hidden] { display: none; }
 .locations-panel > .locations-toolbar:not(form) label { min-width: 0; max-width: none; width: 100%; }
 .locations-panel > .locations-toolbar:not(form) :is(input, select) { width: 100%; min-width: 0; }
 .locations-panel > .locations-toolbar:not(form) > button { width: 100%; min-height: 44px; white-space: normal; }
