@@ -230,7 +230,8 @@ def init_db():
                 """
                 ALTER TABLE etiquettes_unites ADD COLUMN IF NOT EXISTS emplacement TEXT;
                 ALTER TABLE etiquettes_unites ADD COLUMN IF NOT EXISTS emplacement_bloque BOOLEAN NOT NULL DEFAULT FALSE;
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_etiquettes_emplacement_occupe
+                DROP INDEX IF EXISTS idx_etiquettes_emplacement_occupe;
+                CREATE INDEX IF NOT EXISTS idx_etiquettes_emplacement_stock
                     ON etiquettes_unites (UPPER(emplacement))
                     WHERE statut = 'EN_STOCK' AND emplacement IS NOT NULL;
                 """
@@ -1757,13 +1758,13 @@ def normalize_stock_location(value):
 STOCK_LOCATION_FORMAT_ERROR = "Emplacement invalide. Format attendu : U1-C-B1 ou U2-I-C4 (usine 1 ou 2, C complet ou I incomplet)."
 
 
-def stock_location_is_occupied(cur, location):
+def stock_location_is_blocked(cur, location):
     factory, _, place = location.split("-", 2)
     letter, row = place[0], place[1:]
     cur.execute(
         """
         SELECT 1 FROM etiquettes_unites
-        WHERE statut = 'EN_STOCK' AND UPPER(BTRIM(emplacement)) ~ %s
+        WHERE statut = 'EN_STOCK' AND emplacement_bloque AND UPPER(BTRIM(emplacement)) ~ %s
         LIMIT 1
         """,
         (f"^{factory}-[CI]-{letter}0*{row}$",),
@@ -1771,8 +1772,8 @@ def stock_location_is_occupied(cur, location):
     return cur.fetchone() is not None
 
 
-def occupied_stock_location(location):
-    return jsonify({"error": f"L’emplacement {location} est occupé. Scannez un autre emplacement."}), 409
+def blocked_stock_location(location):
+    return jsonify({"error": f"L’emplacement {location} est bloqué. Scannez un autre emplacement."}), 409
 
 
 @app.post("/api/scans")
@@ -1833,10 +1834,9 @@ def scan(user):
                 if label["statut"] == "IMPRIMEE":
                     if not location:
                         return jsonify({"locationRequired": True, "message": "Étiquette reconnue. Scannez l’emplacement."})
-                    if stock_location_is_occupied(cur, location):
-                        return occupied_stock_location(location)
-                    try:
-                        cur.execute(
+                    if stock_location_is_blocked(cur, location):
+                        return blocked_stock_location(location)
+                    cur.execute(
                             """
                             UPDATE etiquettes_unites
                             SET statut = 'EN_STOCK',
@@ -1850,11 +1850,6 @@ def scan(user):
                             """,
                             (processing_status, status_description, now, user["nom_complet"], location, label["id"]),
                         )
-                    except psycopg.errors.UniqueViolation as error:
-                        if error.diag.constraint_name != "idx_etiquettes_emplacement_occupe":
-                            raise
-                        conn.rollback()
-                        return occupied_stock_location(location)
                     cur.execute(
                         """
                         INSERT INTO mouvements_logs
@@ -3150,11 +3145,10 @@ def assign_label_location(user, id_unique):
     if not location:
         return jsonify({"error": STOCK_LOCATION_FORMAT_ERROR}), 400
 
-    try:
-        with get_connection() as conn, conn.cursor() as cur:
-            if stock_location_is_occupied(cur, location):
-                return occupied_stock_location(location)
-            cur.execute(
+    with get_connection() as conn, conn.cursor() as cur:
+        if stock_location_is_blocked(cur, location):
+            return blocked_stock_location(location)
+        cur.execute(
                 """
                 UPDATE etiquettes_unites SET emplacement = %s
                 WHERE id_unique = %s AND statut = 'EN_STOCK' AND emplacement IS NULL
@@ -3162,21 +3156,17 @@ def assign_label_location(user, id_unique):
                 """,
                 (location, id_unique),
             )
-            label = cur.fetchone()
-            if not label:
-                return jsonify({"error": "L’étiquette a changé. Rouvrez le détail du stock."}), 409
-            cur.execute(
+        label = cur.fetchone()
+        if not label:
+            return jsonify({"error": "L’étiquette a changé. Rouvrez le détail du stock."}), 409
+        cur.execute(
                 """
                 INSERT INTO mouvements_logs
                     (etiquette_id, id_unique, type_action, message, operateur)
                 VALUES (%s, %s, 'MODIFICATION_EMPLACEMENT', %s, %s)
                 """,
                 (label["id"], id_unique, f"Emplacement {location} renseigné", user["nom_complet"]),
-            )
-    except psycopg.errors.UniqueViolation as error:
-        if error.diag.constraint_name != "idx_etiquettes_emplacement_occupe":
-            raise
-        return occupied_stock_location(location)
+        )
     return jsonify({"emplacement": location})
 
 
@@ -3191,15 +3181,22 @@ def set_label_location_block(user, id_unique):
     with get_connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            UPDATE etiquettes_unites SET emplacement_bloque = %s
+            SELECT id, emplacement FROM etiquettes_unites
             WHERE id_unique = %s AND statut = 'EN_STOCK' AND emplacement IS NOT NULL
-            RETURNING id, emplacement
+            FOR UPDATE
             """,
-            (blocked, id_unique),
+            (id_unique,),
         )
         label = cur.fetchone()
         if not label:
             return jsonify({"error": "L’emplacement n’est plus occupé. Actualisez la page."}), 409
+        cur.execute(
+            """
+            UPDATE etiquettes_unites SET emplacement_bloque = %s
+            WHERE statut = 'EN_STOCK' AND UPPER(emplacement) = UPPER(%s)
+            """,
+            (blocked, label["emplacement"]),
+        )
         action = "BLOCAGE_EMPLACEMENT" if blocked else "DEBLOCAGE_EMPLACEMENT"
         message = f"Emplacement {label['emplacement']} {'bloqué' if blocked else 'débloqué'}"
         cur.execute(
