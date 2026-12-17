@@ -1953,7 +1953,10 @@ def scan(user):
                     }
             else:
                 if label["statut"] == "EN_STOCK":
-                    if label["emplacement_bloque"]:
+                    if label["emplacement_bloque"] or (
+                        label.get("emplacement")
+                        and stock_location_is_blocked(cur, normalize_stock_location(label["emplacement"]))
+                    ):
                         cur.execute(
                             """
                             INSERT INTO mouvements_logs
