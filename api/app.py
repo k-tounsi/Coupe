@@ -3246,12 +3246,15 @@ def set_label_location_block(user, id_unique):
         label = cur.fetchone()
         if not label:
             return jsonify({"error": "L’emplacement n’est plus occupé. Actualisez la page."}), 409
+        location = normalize_stock_location(label["emplacement"])
+        factory, _, place = location.split("-", 2)
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{factory}-{place}",))
         cur.execute(
             """
             UPDATE etiquettes_unites SET emplacement_bloque = %s
-            WHERE statut = 'EN_STOCK' AND UPPER(emplacement) = UPPER(%s)
+            WHERE statut = 'EN_STOCK' AND UPPER(BTRIM(emplacement)) ~ %s
             """,
-            (blocked, label["emplacement"]),
+            (blocked, f"^{factory}-[CI]-{place[0]}0*{place[1:]}$"),
         )
         action = "BLOCAGE_EMPLACEMENT" if blocked else "DEBLOCAGE_EMPLACEMENT"
         message = f"Emplacement {label['emplacement']} {'bloqué' if blocked else 'débloqué'}"
