@@ -825,7 +825,8 @@ th { color: #64748b; font-size: 12px; text-transform: uppercase; }
 .print-status > span { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: #16a34a; color: #fff; font-weight: 900; }
 .print-status div { display: grid; gap: 2px; }
 .print-status small { color: #4d7c5c; font-size: 10px; }
-.print-actions { display: grid; grid-template-columns: repeat(2, minmax(0, .8fr)) minmax(0, 1.25fr); gap: 10px; margin-top: 14px; }
+.print-actions { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.25fr); gap: 10px; margin-top: 14px; }
+.print-actions:where(:has(#print-preview-pdf:not([hidden]))) { grid-template-columns: repeat(2, minmax(0, .8fr)) minmax(0, 1.25fr); }
 .print-actions button { min-height: 49px; }
 .print-preview-layout { display: grid; grid-template-columns: minmax(230px, .9fr) minmax(220px, 1fr); gap: 18px; align-items: center; min-height: 330px; padding: 16px; background: #f6faf8; border-radius: 12px; }
 .print-label-stage { display: grid; place-items: center; min-height: 290px; }
@@ -2130,7 +2131,8 @@ body.dashboard-immersive:not(.dashboard-menu-open) .stock-board-table tbody tr {
 .locations-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
 .locations-toolbar label:first-child { flex: 1 1 220px; max-width: 420px; }
 .locations-toolbar select { min-width: 130px; }
-.locations-panel > .locations-toolbar:not(form) { display: grid; grid-template-columns: minmax(180px, 1.4fr) minmax(180px, 1.2fr) minmax(130px, .7fr) minmax(125px, .65fr) minmax(220px, 1fr); gap: 12px; align-items: end; }
+.locations-panel > .locations-toolbar:not(form) { display: grid; grid-template-columns: minmax(180px, 1.4fr) minmax(180px, 1.2fr) minmax(130px, .7fr) minmax(125px, .65fr); gap: 12px; align-items: end; }
+.locations-panel > .locations-toolbar:not(form):where(:has(#location-demo:not([hidden]))) { grid-template-columns: minmax(180px, 1.4fr) minmax(180px, 1.2fr) minmax(130px, .7fr) minmax(125px, .65fr) minmax(220px, 1fr); }
 .locations-panel > .locations-toolbar:not(form) > #location-demo[hidden] { display: none; }
 .locations-panel > .locations-toolbar:not(form) label { min-width: 0; max-width: none; width: 100%; }
 .locations-panel > .locations-toolbar:not(form) :is(input, select) { width: 100%; min-width: 0; }
