@@ -109,6 +109,50 @@ class PrintingTests(unittest.TestCase):
         ]
         self.assertEqual([(row[2], row[3]) for row in inserts], [(20, "A5_PAYSAGE"), (3, "A5_PAYSAGE")])
 
+    def test_virtual_pdf_printer_creates_real_printed_labels_and_never_sends_to_printer(self):
+        with patch.object(application, "get_connection") as connection, patch.object(
+            application, "print_pdf_direct",
+        ) as send, patch.object(application, "uuid4", return_value=SimpleNamespace(hex="C" * 32)):
+            cursor = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchone.side_effect = [self.article, {"id": 12, "id_unique": "TC-CCCCCCCCCCCC"}]
+            response = self.client.post("/api/labels/print", json={
+                "articleId": 7, "chariot": "0023", "quantity": 15, "confirmed": True,
+                "printerId": "pdf", "direct": True, "format": "A5_PAYSAGE",
+            })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "application/pdf")
+        self.assert_a5(response.data, 1)
+        self.assertIn(b"TC-CCCCCCCCCCCC", pdf_content(response.data))
+        self.assertIn(b"15 pcs", pdf_content(response.data))
+        self.assertIn(b"0023", pdf_content(response.data))
+        statements = cursor.execute.call_args_list
+        inserts = [call for call in statements if "INSERT INTO etiquettes_unites" in call.args[0]]
+        self.assertEqual(len(inserts), 1)
+        self.assertIn("'IMPRIMEE'", inserts[0].args[0])
+        self.assertEqual(inserts[0].args[1], ("TC-CCCCCCCCCCCC", 7, 15, "A5_PAYSAGE", "TEST", "0023"))
+        self.assertTrue(any("INSERT INTO mouvements_logs" in call.args[0] and "'IMPRESSION'" in call.args[0] for call in statements))
+        self.assertFalse(any("FROM printer_config" in call.args[0] for call in statements))
+        send.assert_not_called()
+
+    def test_virtual_pdf_printer_reprints_existing_id_without_creating_label(self):
+        with patch.object(application, "get_connection") as connection, patch.object(
+            application, "print_pdf_direct",
+        ) as send:
+            cursor = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchone.side_effect = [
+                {**self.article, "id": 12, "id_unique": "TC-CCCCCCCCCCCC", "quantite": 15, "numero_chariot": "0023"},
+                {"default_format": "A5_PAYSAGE", "enabled": False},
+            ]
+            response = self.client.post("/api/admin/labels/TC-CCCCCCCCCCCC/reprint", json={
+                "printerId": "pdf", "direct": True, "preserve": True,
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "application/pdf")
+        self.assertIn(b"TC-CCCCCCCCCCCC", pdf_content(response.data))
+        self.assertFalse(any("INSERT INTO etiquettes_unites" in call.args[0] for call in cursor.execute.call_args_list))
+        send.assert_not_called()
+
     def test_role_printers_are_selected_separately(self):
         printer = {
             "model": "Kyocera 1060",

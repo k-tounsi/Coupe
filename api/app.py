@@ -50,6 +50,7 @@ PAGE_FORMATS = {
     "A5_PAYSAGE": (210, 148),
     "A5_PORTRAIT": (148, 210),
 }
+PDF_PRINTER_ID = "pdf"
 
 
 def get_role_printer(printer_config, role):
@@ -73,7 +74,7 @@ def get_role_printer(printer_config, role):
 
 
 def get_print_role(role, printer_id):
-    if printer_id is None:
+    if printer_id is None or printer_id == PDF_PRINTER_ID:
         return role
     if printer_id == "1":
         return "Magasinier"
@@ -827,10 +828,11 @@ def labels_print(user):
         return jsonify({"error": "Saisissez un numéro de chariot de 1 à 18 chiffres."}), 400
     label_format = normalize_page_format(data.get("format"))
     confirmed = bool(data.get("confirmed"))
-    direct = bool(data.get("direct"))
+    printer_id = data.get("printerId")
+    direct = bool(data.get("direct")) and printer_id != PDF_PRINTER_ID
 
     try:
-        print_role = get_print_role(user["role"], data.get("printerId"))
+        print_role = get_print_role(user["role"], printer_id)
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
     try:
@@ -1622,9 +1624,10 @@ def export_label_pdf(user, id_unique):
 def reprint_label(user, id_unique):
     data = request.get_json(silent=True) or {}
     preserve = bool(data.get("preserve", True))
-    direct = bool(data.get("direct"))
+    printer_id = data.get("printerId")
+    direct = bool(data.get("direct")) and printer_id != PDF_PRINTER_ID
     try:
-        print_role = get_print_role(user["role"], data.get("printerId"))
+        print_role = get_print_role(user["role"], printer_id)
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
     with get_connection() as conn:

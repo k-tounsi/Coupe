@@ -18,6 +18,7 @@ let detailPage = 1;
 const DETAIL_PAGE_SIZE = 8;
 const IDLE_DELAY = 5000;
 const SESSION_PRINTER_KEY = "tc_session_printer_id";
+const PDF_PRINTER_ID = "pdf";
 const STOCK_LOCATION_FORMAT_ERROR = "Emplacement invalide. Format attendu : U1-C-B1 ou U2-I-C4 (usine 1 ou 2, C complet ou I incomplet).";
 const IDLE_FILTER_EVENTS = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
 const sectionRoutes = {
@@ -1495,6 +1496,7 @@ document.querySelector("#detail-page-controls").addEventListener("click", (event
 });
 
 function loadPrintSection() {
+  updatePrintDestinationControl();
   printForm.elements.reference.focus();
   loadPrintedLabels();
 }
@@ -1659,6 +1661,7 @@ function showPrintStatus(title, message, ready = false) {
 }
 
 function setPrintConfirmMode(mode, direct) {
+  printConfirmMode = mode;
   const title = document.querySelector("#print-confirm-title");
   const subtitle = document.querySelector("#print-confirm-subtitle");
   const submit = document.querySelector("#print-confirm-submit");
@@ -1709,14 +1712,25 @@ async function loadPrintedLabels() {
 document.querySelector("#labels-history-refresh").addEventListener("click", loadPrintedLabels);
 const printSubmit = printForm.querySelector('button[type="submit"]');
 const printPreviewButton = document.querySelector("#print-preview-pdf");
+const printDestinationButton = document.querySelector("#print-change-destination");
 const printerSelect = document.querySelector("#print-printer-select");
 let printPending = false;
+let printConfirmMode = "print";
+
+function rememberedPrinterId() {
+  return (localStorage.getItem(SESSION_PRINTER_KEY) ?? sessionStorage.getItem(SESSION_PRINTER_KEY)) || undefined;
+}
+
+function updatePrintDestinationControl() {
+  printDestinationButton.hidden = !rememberedPrinterId();
+}
 
 async function runPrintRequest(action) {
   if (printPending) return;
   printPending = true;
   printSubmit.disabled = true;
   printPreviewButton.disabled = true;
+  printDestinationButton.disabled = true;
   try {
     await action();
   } catch (error) {
@@ -1725,11 +1739,13 @@ async function runPrintRequest(action) {
     printPending = false;
     printSubmit.disabled = false;
     printPreviewButton.disabled = false;
+    printDestinationButton.disabled = false;
   }
 }
 
 async function confirmPrint(dialog) {
   const printUser = currentUser;
+  syncPrintDestination();
   dialog.returnValue = "";
   const decision = await new Promise((resolve) => {
     dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
@@ -1738,8 +1754,12 @@ async function confirmPrint(dialog) {
   const printerId = printerSelect.value || undefined;
   printerSelect.value = "";
   dialog.returnValue = "";
-  const confirmed = decision === "confirm" && currentUser === printUser && localStorage.getItem("tc_token") === token;
-  if (confirmed && printerId) localStorage.setItem(SESSION_PRINTER_KEY, printerId);
+  const confirmed = decision === "confirm" && !!printerId && currentUser === printUser && localStorage.getItem("tc_token") === token;
+  if (confirmed && printerId !== PDF_PRINTER_ID) {
+    localStorage.setItem(SESSION_PRINTER_KEY, printerId);
+    sessionStorage.removeItem(SESSION_PRINTER_KEY);
+    updatePrintDestinationControl();
+  }
   return { confirmed, printerId };
 }
 
@@ -1781,24 +1801,25 @@ async function reprintLabel(labelId) {
   const printUser = currentUser;
   const printer = await loadPrinterConfigForConfirmation();
   if (!printer || printUser !== currentUser) return;
-  const { direct, selectedPrinterId } = printer;
+  const { direct: physicalAvailable, selectedPrinterId } = printer;
   let printerId = selectedPrinterId;
   if (!printerId) {
-    setPrintConfirmMode("reprint", direct);
+    setPrintConfirmMode("reprint", physicalAvailable);
     const dialog = document.querySelector("#print-confirm-dialog");
     document.querySelector("#print-confirm-details").innerHTML = `
     <div><span>Nombre d'étiquettes</span><strong>1</strong></div>
     <div><span>ID unique</span><strong>${escapeHtml(labelId)}</strong></div>
     <div><span>Dimensions</span><strong>${printer.label_width_mm} × ${printer.label_height_mm} mm</strong></div>
-    <div class="${direct ? "printer-ready" : "printer-pdf"}">
+    <div class="${physicalAvailable ? "printer-ready" : "printer-pdf"}">
       <span>Mode d'impression</span>
-      <strong id="print-confirm-printer-name">${direct ? "Choisissez l'imprimante 1 ou 2 ci-dessous" : "PDF A5 — impression directe disponible après configuration"}</strong>
+      <strong id="print-confirm-printer-name">Choisissez une destination ci-dessous</strong>
     </div>
   `;
     const decision = await confirmPrint(dialog);
     if (!decision.confirmed) return;
     printerId = decision.printerId;
   }
+  const direct = printerId !== PDF_PRINTER_ID;
   try {
     const response = await fetch(`/api/admin/labels/${encodeURIComponent(labelId)}/reprint`, {
       method: "POST",
@@ -1817,7 +1838,8 @@ async function reprintLabel(labelId) {
       return;
     }
     await downloadLabelPdf(response, `duplicata-${labelId}`);
-    showToast("Duplicata A5 généré — à imprimer avec le pilote sélectionné");
+    showToast("Duplicata A5 enregistré en PDF");
+    loadPrintedLabels();
   } catch (error) {
     showAlert(error.message, "error");
   }
@@ -1842,6 +1864,9 @@ printForm.addEventListener("submit", (event) => {
 });
 
 printPreviewButton.addEventListener("click", () => runPrintRequest(previewPrintPdf));
+printDestinationButton.addEventListener("click", () => {
+  if (printForm.reportValidity()) runPrintRequest(() => printLabels({ chooseDestination: true }));
+});
 
 async function previewPrintPdf() {
   if (!printForm.reportValidity()) return;
@@ -1900,7 +1925,7 @@ async function previewPrintPdf() {
   }
 }
 
-async function printLabels() {
+async function printLabels({ chooseDestination = false } = {}) {
   if (!selectedArticle) {
     if (choiceField.hidden) await lookupPrintReference();
     else articleChoice.focus();
@@ -1915,9 +1940,9 @@ async function printLabels() {
     && request === referenceRequest && articleId === selectedArticle?.id
     && quantity === quantityInput.valueAsNumber && chariot === chariotInput.value;
 
-  const printer = await loadPrinterConfigForConfirmation();
+  const printer = await loadPrinterConfigForConfirmation({ chooseDestination });
   if (!printer || !formMatchesRequest()) return;
-  const { direct, selectedPrinterId } = printer;
+  const { direct: physicalAvailable, selectedPrinterId } = printer;
   let printerId = selectedPrinterId;
   if (!printerId) {
     const preview = await api("/api/labels/preview", {
@@ -1925,7 +1950,7 @@ async function printLabels() {
       body: JSON.stringify({ articleId: Number(articleId), quantity }),
     });
     if (!formMatchesRequest()) return;
-    setPrintConfirmMode("print", direct);
+    setPrintConfirmMode("print", physicalAvailable);
     const dialog = document.querySelector("#print-confirm-dialog");
     document.querySelector("#print-confirm-details").innerHTML = `
     <div><span>Nombre d'étiquettes</span><strong>${preview.labels.length}</strong></div>
@@ -1934,9 +1959,9 @@ async function printLabels() {
     <div><span>Conditionnement</span><strong>${preview.cstd} pièces / étiquette</strong></div>
     <div><span>Référence</span><strong>${escapeHtml(preview.article.reference)}</strong></div>
     <div><span>Dimensions</span><strong>${printer.label_width_mm} × ${printer.label_height_mm} mm</strong></div>
-    <div class="${direct ? "printer-ready" : "printer-pdf"}">
+    <div class="${physicalAvailable ? "printer-ready" : "printer-pdf"}">
       <span>Mode d'impression</span>
-      <strong id="print-confirm-printer-name">${direct ? "Choisissez l'imprimante 1 ou 2 ci-dessous" : "PDF A5 — impression directe disponible après configuration"}</strong>
+      <strong id="print-confirm-printer-name">Choisissez une destination ci-dessous</strong>
     </div>
     ${preview.remainder ? `<p class="remainder-note">Inclut 1 étiquette reliquat de ${preview.remainder} pièce(s).</p>` : ""}
   `;
@@ -1944,6 +1969,7 @@ async function printLabels() {
     if (!decision.confirmed || !formMatchesRequest()) return;
     printerId = decision.printerId;
   }
+  const direct = printerId !== PDF_PRINTER_ID;
 
   try {
     const response = await fetch("/api/labels/print", {
@@ -1971,7 +1997,7 @@ async function printLabels() {
       showToast(`${result.labels} étiquette(s) envoyée(s) à ${result.printer}`);
     } else {
       await downloadLabelPdf(response, "etiquettes-decoupe-a5");
-      showToast("PDF A5 généré — à imprimer avec le pilote sélectionné");
+      showToast("PDF A5 enregistré — étiquette(s) ajoutée(s) à l'historique comme imprimée(s)");
     }
     if (formMatchesRequest()) resetPrintForm();
     loadPrintedLabels();
@@ -1980,29 +2006,30 @@ async function printLabels() {
   }
 }
 
-async function loadPrinterConfigForConfirmation() {
+async function loadPrinterConfigForConfirmation({ chooseDestination = false } = {}) {
   try {
     const config = await api("/api/printer/status");
     if (!token || localStorage.getItem("tc_token") !== token) {
       throw new Error("La session a changé. Reconnectez-vous pour imprimer.");
     }
     const direct = config.printers.some((printer) => printer.enabled);
-    const savedPrinterId = localStorage.getItem(SESSION_PRINTER_KEY);
-    const selectedPrinterId = (savedPrinterId ?? sessionStorage.getItem(SESSION_PRINTER_KEY)) || undefined;
+    const savedPrinterId = rememberedPrinterId();
+    const selectedPrinterId = config.printers.some((printer) => printer.id === savedPrinterId && printer.enabled)
+      ? savedPrinterId : undefined;
     if (selectedPrinterId) {
-      if (!config.printers.some((printer) => printer.id === selectedPrinterId && printer.enabled)) {
-        throw new Error("L’imprimante de cette session est désactivée. Reconnectez-vous pour en choisir une autre.");
-      }
-      if (savedPrinterId === null) {
-        localStorage.setItem(SESSION_PRINTER_KEY, selectedPrinterId);
-        sessionStorage.removeItem(SESSION_PRINTER_KEY);
-      }
-      return { ...config, direct, selectedPrinterId };
+      localStorage.setItem(SESSION_PRINTER_KEY, selectedPrinterId);
+      sessionStorage.removeItem(SESSION_PRINTER_KEY);
+      updatePrintDestinationControl();
+      if (!chooseDestination) return { ...config, direct, selectedPrinterId };
+    } else if (savedPrinterId) {
+      localStorage.setItem(SESSION_PRINTER_KEY, "");
+      sessionStorage.removeItem(SESSION_PRINTER_KEY);
+      updatePrintDestinationControl();
     }
-    document.querySelector("#print-printer-field").hidden = !direct;
-    printerSelect.required = direct;
-    printerSelect.disabled = !direct;
-    printerSelect.replaceChildren(new Option("Sélectionnez l'imprimante 1 ou 2", ""));
+    document.querySelector("#print-printer-field").hidden = false;
+    printerSelect.required = true;
+    printerSelect.disabled = false;
+    printerSelect.replaceChildren(new Option("Sélectionnez une imprimante ou le PDF", ""));
     for (const printer of config.printers) {
       const option = new Option(
         `${printer.name} — ${printer.model} — ${printer.ip_address || "Non configurée"}:${printer.port}`,
@@ -2011,6 +2038,8 @@ async function loadPrinterConfigForConfirmation() {
       option.disabled = !printer.enabled;
       printerSelect.add(option);
     }
+    printerSelect.add(new Option("Enregistrer en PDF", PDF_PRINTER_ID));
+    printerSelect.value = selectedPrinterId || (direct ? "" : PDF_PRINTER_ID);
     return { ...config, direct };
   } catch (error) {
     showAlert(error.message, "error");
@@ -2018,10 +2047,20 @@ async function loadPrinterConfigForConfirmation() {
   }
 }
 
-document.querySelector("#print-printer-select").addEventListener("change", (event) => {
-  document.querySelector("#print-confirm-printer-name").textContent =
-    event.target.selectedOptions[0].textContent;
-});
+function syncPrintDestination() {
+  const isPdf = printerSelect.value === PDF_PRINTER_ID;
+  const status = document.querySelector("#print-confirm-printer-name");
+  status.textContent = isPdf
+    ? "PDF A5 — enregistré dans l'historique, sans impression physique"
+    : printerSelect.value ? printerSelect.selectedOptions[0].textContent : "Choisissez une imprimante ou Enregistrer en PDF";
+  status.parentElement.classList.toggle("printer-pdf", isPdf);
+  status.parentElement.classList.toggle("printer-ready", !isPdf);
+  document.querySelector("#print-confirm-submit").textContent = isPdf
+    ? "Enregistrer en PDF"
+    : printConfirmMode === "reprint" ? "Réimprimer directement" : "Imprimer directement";
+}
+
+printerSelect.addEventListener("change", syncPrintDestination);
 
 function readLabelPdf(response) {
   if (!(response.headers.get("content-type") || "").includes("application/pdf")) {

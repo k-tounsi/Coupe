@@ -14,7 +14,7 @@
     <link rel="icon" type="image/png" href="/sage-favicon.png" />
     <link rel="apple-touch-icon" href="/sage-favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=actions-masquees" />
+    <link rel="stylesheet" href="/styles.css?v=destination-pdf" />
   </head>
   <body>
     <main id="login-screen" class="login-screen">
@@ -249,9 +249,10 @@
                 <div class="print-actions">
                   <button type="button" class="secondary" id="print-reset">↻ Réinitialiser</button>
                   <button type="button" class="secondary" id="print-preview-pdf" hidden>Aperçu PDF</button>
+                  <button type="button" class="secondary" id="print-change-destination" hidden>Changer de destination</button>
                   <button type="submit">▣ Imprimer directement</button>
                 </div>
-                <p class="section-description">Imprimante A5 paysage (210 × 148 mm), taille réelle 100 %. Impression directe PCL 5/PJL sur le port 9100 ; PDF disponible si l'envoi direct échoue.</p>
+                <p class="section-description">Format A5 paysage (210 × 148 mm), taille réelle 100 %. Impression directe PCL 5/PJL sur le port 9100 ou enregistrement en PDF.</p>
               </form>
             </article>
 
@@ -1157,6 +1158,6 @@
 
     <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
     <script src="/sweetalert2.all.min.js"></script>
-    <script src="/app.js?v=historique-pdf"></script>
+    <script src="/app.js?v=destination-pdf"></script>
   </body>
 </html>
