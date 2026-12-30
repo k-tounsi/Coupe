@@ -1142,7 +1142,7 @@ def print_pdf_direct(pdf_bytes, host, port=9100, page_format="A5_PAYSAGE"):
 
 def build_label_pdf(
     article, quantities, unique_ids, page_format="A5_PAYSAGE", duplicate=False,
-    *, chariot=None, printed_by=None,
+    *, chariot=None, printed_by=None, printed_at=None,
 ):
     output = io.BytesIO()
     page_format = normalize_page_format(page_format)
@@ -1151,7 +1151,7 @@ def build_label_pdf(
     pdf = canvas.Canvas(output, pagesize=page_size)
     width, height = page_size
     sage_green = HexColor("#20b765")
-    printed_at = utc_now().astimezone(ZoneInfo("Africa/Tunis")) if printed_by is not None else None
+    printed_at = (printed_at or utc_now()).astimezone(ZoneInfo("Africa/Tunis")) if printed_by is not None else None
 
     def draw_fitted_field(text, x, y, size, max_width, *, centered=False):
         while size > 8 and pdf.stringWidth(text, "Helvetica-Bold", size) > max_width:
@@ -1581,6 +1581,40 @@ def list_labels(user):
                 (limit,),
             )
             return jsonify(cur.fetchall())
+
+
+@app.get("/api/labels/<id_unique>/pdf")
+@require_auth
+def export_label_pdf(user, id_unique):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT e.id_unique, e.quantite, e.format_impression, e.numero_chariot::text,
+                       e.date_impression, e.operateur_impression,
+                       a.projet, a.version, a.coiffe, a.reference, a.designation
+                FROM etiquettes_unites e
+                JOIN articles_referentiel a ON a.id = e.article_id
+                WHERE e.id_unique = %s
+                """,
+                (id_unique,),
+            )
+            label = cur.fetchone()
+    if not label:
+        return jsonify({"error": "Étiquette inconnue"}), 404
+
+    pdf = build_label_pdf(
+        label, [label["quantite"]], [label["id_unique"]],
+        label["format_impression"], chariot=label.get("numero_chariot"),
+        printed_by=label.get("operateur_impression") or "-",
+        printed_at=label["date_impression"],
+    )
+    response = send_file(
+        io.BytesIO(pdf), mimetype="application/pdf", as_attachment=True,
+        download_name=f"etiquette-{label['id_unique']}.pdf",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.post("/api/admin/labels/<id_unique>/reprint")

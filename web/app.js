@@ -1695,7 +1695,10 @@ async function loadPrintedLabels() {
         <td>${escapeHtml(row.numero_chariot ?? "—")}</td>
         <td>${escapeHtml(row.operateur_impression || "—")}</td>
         <td><span class="status ${row.statut === "SORTIE" ? "alerte" : "normal"}">${escapeHtml(row.statut)}</span></td>
-        <td><button class="small" type="button" data-reprint="${escapeHtml(row.id_unique)}">Réimprimer</button></td>
+        <td><div class="printed-label-actions">
+          <button class="small secondary" type="button" data-export-label-pdf="${escapeHtml(row.id_unique)}" title="Télécharger l'étiquette en PDF" aria-label="Télécharger le PDF de l'étiquette ${escapeHtml(row.id_unique)}">PDF</button>
+          <button class="small" type="button" data-reprint="${escapeHtml(row.id_unique)}">Réimprimer</button>
+        </div></td>
       </tr>
     `).join("") || '<tr><td colspan="12">Aucune étiquette imprimée.</td></tr>';
   } catch (error) {
@@ -1705,6 +1708,7 @@ async function loadPrintedLabels() {
 
 document.querySelector("#labels-history-refresh").addEventListener("click", loadPrintedLabels);
 const printSubmit = printForm.querySelector('button[type="submit"]');
+const printPreviewButton = document.querySelector("#print-preview-pdf");
 const printerSelect = document.querySelector("#print-printer-select");
 let printPending = false;
 
@@ -1712,6 +1716,7 @@ async function runPrintRequest(action) {
   if (printPending) return;
   printPending = true;
   printSubmit.disabled = true;
+  printPreviewButton.disabled = true;
   try {
     await action();
   } catch (error) {
@@ -1719,6 +1724,7 @@ async function runPrintRequest(action) {
   } finally {
     printPending = false;
     printSubmit.disabled = false;
+    printPreviewButton.disabled = false;
   }
 }
 
@@ -1738,9 +1744,38 @@ async function confirmPrint(dialog) {
 }
 
 document.querySelector("#printed-labels-list").addEventListener("click", (event) => {
+  const pdfButton = event.target.closest("[data-export-label-pdf]");
+  if (pdfButton) {
+    exportLabelPdf(pdfButton);
+    return;
+  }
   const button = event.target.closest("[data-reprint]");
   if (button) runPrintRequest(() => reprintLabel(button.dataset.reprint));
 });
+
+async function exportLabelPdf(button) {
+  if (button.disabled) return;
+  const labelId = button.dataset.exportLabelPdf;
+  const exportToken = token;
+  const exportUser = currentUser;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/labels/${encodeURIComponent(labelId)}/pdf`, {
+      headers: { "Accept": "application/pdf", "Authorization": `Bearer ${exportToken}` },
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || `Extraction PDF impossible (${response.status})`);
+    }
+    if (token !== exportToken || currentUser !== exportUser || localStorage.getItem("tc_token") !== exportToken) return;
+    await downloadLabelPdf(response, `etiquette-${labelId}`);
+  } catch (error) {
+    showAlert(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
 
 async function reprintLabel(labelId) {
   const printUser = currentUser;
@@ -1805,6 +1840,65 @@ printForm.addEventListener("submit", (event) => {
   event.preventDefault();
   runPrintRequest(printLabels);
 });
+
+printPreviewButton.addEventListener("click", () => runPrintRequest(previewPrintPdf));
+
+async function previewPrintPdf() {
+  if (!printForm.reportValidity()) return;
+  if (!selectedArticle) {
+    if (choiceField.hidden) await lookupPrintReference();
+    else articleChoice.focus();
+    return;
+  }
+
+  const articleId = selectedArticle.id;
+  const quantity = quantityInput.valueAsNumber;
+  const chariot = chariotInput.value;
+  const printUser = currentUser;
+  const previewToken = token;
+  const request = referenceRequest;
+  // Open during the click, before the network request, to avoid popup blocking.
+  const previewWindow = window.open("about:blank", "_blank");
+  if (!previewWindow) throw new Error("Autorisez les fenêtres contextuelles pour afficher l'aperçu PDF.");
+
+  try {
+    previewWindow.opener = null;
+    previewWindow.document.title = "Aperçu PDF A5";
+    previewWindow.document.body.textContent = "Génération de l'aperçu PDF…";
+    const response = await fetch("/api/labels/preview", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/pdf",
+        "Authorization": `Bearer ${previewToken}`,
+      },
+      body: JSON.stringify({ articleId: Number(articleId), quantity, chariot }),
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || `Aperçu PDF impossible (${response.status})`);
+    }
+    const blob = await readLabelPdf(response);
+    if (previewWindow.closed || currentUser !== printUser || token !== previewToken
+        || localStorage.getItem("tc_token") !== previewToken || request !== referenceRequest
+        || articleId !== selectedArticle?.id || quantity !== quantityInput.valueAsNumber
+        || chariot !== chariotInput.value) {
+      previewWindow.close();
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    previewWindow.location.replace(url);
+    const cleanup = window.setInterval(() => {
+      if (!previewWindow.closed) return;
+      URL.revokeObjectURL(url);
+      window.clearInterval(cleanup);
+    }, 5000);
+  } catch (error) {
+    previewWindow.close();
+    throw error;
+  }
+}
 
 async function printLabels() {
   if (!selectedArticle) {

@@ -4,6 +4,7 @@ import os
 import re
 import unittest
 import zlib
+from datetime import datetime, timezone
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -175,6 +176,47 @@ class PrintingTests(unittest.TestCase):
         self.assertEqual(content.count(b"APERCU-00000000"), 4)
         self.assertTrue(all(call.args[0].lstrip().startswith("SELECT") for call in cursor.execute.call_args_list))
         printer.assert_not_called()
+
+    def test_history_pdf_preserves_original_label_without_print_or_database_changes(self):
+        label = {
+            **self.article,
+            "id_unique": "TC-HISTORY12345",
+            "quantite": 21,
+            "format_impression": "A5_PAYSAGE",
+            "numero_chariot": "00025",
+            "date_impression": datetime(2026, 12, 11, 11, 4, tzinfo=timezone.utc),
+            "operateur_impression": "OPERATEUR ORIGINAL",
+        }
+        with patch.object(application, "get_connection") as connection, patch.object(
+            application, "print_pdf_direct",
+        ) as printer:
+            cursor = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchone.return_value = label
+            response = self.client.get(f"/api/labels/{label['id_unique']}/pdf")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "application/pdf")
+        self.assertIn(f"etiquette-{label['id_unique']}.pdf", response.headers["Content-Disposition"])
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assert_a5(response.data, 1)
+        content = pdf_content(response.data)
+        for expected in (b"TC-HISTORY12345", b"21 pcs", b"00025", b"11/12/2026", b"12:04", b"OPERATEUR ORIGINAL"):
+            self.assertIn(expected, content)
+        self.assertNotIn(b"DUPLICATA", content)
+        cursor.execute.assert_called_once()
+        self.assertTrue(cursor.execute.call_args.args[0].lstrip().startswith("SELECT"))
+        self.assertEqual(cursor.execute.call_args.args[1], (label["id_unique"],))
+        printer.assert_not_called()
+
+    def test_history_pdf_missing_label_returns_404(self):
+        with patch.object(application, "get_connection") as connection, patch.object(
+            application, "build_label_pdf",
+        ) as builder:
+            cursor = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchone.return_value = None
+            response = self.client.get("/api/labels/TC-MISSING/pdf")
+        self.assertEqual(response.status_code, 404)
+        builder.assert_not_called()
 
     def test_successive_jetdirect_jobs_have_distinct_payloads_and_boundaries(self):
         with patch.object(application.os.path, "exists", return_value=False), patch.object(
