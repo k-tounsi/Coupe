@@ -45,6 +45,94 @@ class PrintingTests(unittest.TestCase):
         self.addCleanup(auth.stop)
         self.client = application.app.test_client()
 
+    def test_partial_exit_records_quantity_and_keeps_label_in_stock(self):
+        label = {
+            "id": 7, "id_unique": "TC-123456789ABC", "statut": "EN_STOCK",
+            "quantite": 100, "emplacement_bloque": False, "emplacement": None,
+            "etat_traitement": "COMPLET", "description_statut": "",
+            "reference": "REF", "projet": "P", "coiffe": "C", "version": "V",
+        }
+        with patch.object(application, "get_connection") as connection:
+            cur = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cur.fetchone.return_value = label
+            response = self.client.post("/api/scans", json={
+                "code": label["id_unique"], "mode": "SORTIE",
+                "receiver": {"name": "Récepteur", "matricule": "123"},
+                "exitQuantity": 35, "expectedQuantity": 100,
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()["remainingQuantity"], 65)
+            self.assertTrue(response.get_json()["partialExit"])
+            calls = cur.execute.call_args_list
+            self.assertTrue(any("SET quantite = %s" in str(call) and "(65, 7)" in str(call) for call in calls))
+            self.assertTrue(any("quantite_mouvement, recepteur_nom, recepteur_matricule" in str(call) for call in calls))
+
+    def test_exit_rejects_stale_or_excess_quantity(self):
+        label = {
+            "id": 7, "statut": "EN_STOCK", "quantite": 100,
+            "emplacement_bloque": False, "emplacement": None,
+            "reference": "REF",
+        }
+        for quantity, expected, status in ((101, 100, 400), (35, 99, 409)):
+            with self.subTest(quantity=quantity, expected=expected), patch.object(application, "get_connection") as connection:
+                cur = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+                cur.fetchone.return_value = label
+                response = self.client.post("/api/scans", json={
+                    "code": "TC-123456789ABC", "mode": "SORTIE",
+                    "receiver": {"name": "Récepteur", "matricule": "123"},
+                    "exitQuantity": quantity, "expectedQuantity": expected,
+                })
+                self.assertEqual(response.status_code, status)
+                self.assertFalse(any("UPDATE etiquettes_unites" in str(call) for call in cur.execute.call_args_list))
+
+    def test_exit_preview_does_not_change_stock(self):
+        with patch.object(application, "get_connection") as connection:
+            cur = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cur.fetchone.return_value = {"id": 7, "statut": "EN_STOCK", "quantite": 100, "reference": "REF"}
+            response = self.client.post("/api/scans", json={"code": "TC-123456789ABC", "mode": "SORTIE"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()["availableQuantity"], 100)
+            self.assertFalse(any("UPDATE etiquettes_unites" in str(call) for call in cur.execute.call_args_list))
+
+    def test_read_only_exit_preview_returns_quantity(self):
+        with patch.object(application, "get_connection") as connection:
+            cur = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cur.fetchone.return_value = {"statut": "EN_STOCK", "quantite": 100, "reference": "REF",
+                                         "emplacement": None, "emplacement_bloque": False}
+            response = self.client.get("/api/scans/exit-preview/TC-123456789ABC")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()["availableQuantity"], 100)
+            self.assertFalse(any("UPDATE " in str(call) or "INSERT " in str(call) for call in cur.execute.call_args_list))
+
+    def test_exit_preview_explains_printed_label_requires_entry(self):
+        with patch.object(application, "get_connection") as connection:
+            cur = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cur.fetchone.return_value = {"statut": "IMPRIMEE", "quantite": 11, "reference": "REF"}
+            response = self.client.get("/api/scans/exit-preview/TC-A59F9D2780E4")
+            self.assertEqual(response.status_code, 409)
+            self.assertIn("Entrée magasin", response.get_json()["error"])
+            self.assertFalse(any("UPDATE " in str(call) for call in cur.execute.call_args_list))
+
+    def test_complete_exit_releases_location(self):
+        label = {
+            "id": 7, "statut": "EN_STOCK", "quantite": 35,
+            "emplacement_bloque": False, "emplacement": None,
+            "etat_traitement": "COMPLET", "description_statut": "",
+            "reference": "REF", "projet": "P", "coiffe": "C", "version": "V",
+        }
+        with patch.object(application, "get_connection") as connection:
+            cur = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cur.fetchone.return_value = label
+            response = self.client.post("/api/scans", json={
+                "code": "TC-123456789ABC", "mode": "SORTIE",
+                "receiver": {"name": "Récepteur", "matricule": "123"},
+                "exitQuantity": 35, "expectedQuantity": 35,
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.get_json()["partialExit"])
+            self.assertEqual(response.get_json()["status"], "SORTIE")
+            self.assertTrue(any("emplacement = NULL" in str(call) for call in cur.execute.call_args_list))
+
     def assert_a5(self, document, pages):
         boxes = re.findall(rb"/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]", document)
         self.assertEqual(len(boxes), pages)

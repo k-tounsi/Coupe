@@ -315,7 +315,13 @@ async function loadDashboard(line = "") {
   const requestId = ++dashboardRequestId;
   try {
     selectedDashboardLine = line;
-    const result = await api(`/api/dashboard${line ? `?line=${encodeURIComponent(line)}` : ""}`, { cache: "no-store" });
+    const params = new URLSearchParams();
+    if (line) params.set("line", line);
+    const from = document.querySelector("#detail-date-from").value;
+    const to = document.querySelector("#detail-date-to").value;
+    if (from) params.set("date_from", from);
+    if (to) params.set("date_to", to);
+    const result = await api(`/api/dashboard?${params}`, { cache: "no-store" });
     if (requestId !== dashboardRequestId) return;
     dashboardSource = result;
     applySavedDashboardFilters();
@@ -720,9 +726,39 @@ document.querySelector("#reset-detail-filters").addEventListener("click", () => 
   dashboardFilters = { project: "", version: "", coiffe: "", reference: "" };
   detailStatusFilter = "ALL";
   detailPage = 1;
+  document.querySelector("#detail-date-from").value = "";
+  document.querySelector("#detail-date-to").value = "";
+  document.querySelector("#dashboard-date-from").value = "";
+  document.querySelector("#dashboard-date-to").value = "";
   saveDashboardFilters();
   populateDashboardFilters();
-  renderDashboard();
+  loadDashboard(selectedDashboardLine);
+});
+
+["#detail-date-from", "#detail-date-to", "#dashboard-date-from", "#dashboard-date-to"].forEach(selector => {
+  document.querySelector(selector).addEventListener("change", () => {
+    const dashboardInput = selector.startsWith("#dashboard");
+    const suffix = selector.endsWith("from") ? "from" : "to";
+    const counterpart = document.querySelector(`#${dashboardInput ? "detail" : "dashboard"}-date-${suffix}`);
+    counterpart.value = document.querySelector(selector).value;
+    const from = document.querySelector("#detail-date-from").value;
+    const to = document.querySelector("#detail-date-to").value;
+    if (from && to && from > to) {
+      showAlert("La date de début doit précéder ou être égale à la date de fin.", "error");
+      document.querySelector(selector).value = "";
+      counterpart.value = "";
+      loadDashboard(selectedDashboardLine);
+      return;
+    }
+    detailPage = 1;
+    loadDashboard(selectedDashboardLine);
+  });
+});
+document.querySelector("#dashboard-date-reset").addEventListener("click", () => {
+  ["#detail-date-from", "#detail-date-to", "#dashboard-date-from", "#dashboard-date-to"].forEach(selector => {
+    document.querySelector(selector).value = "";
+  });
+  loadDashboard(selectedDashboardLine);
 });
 
 document.querySelectorAll("[data-open-section]").forEach((button) => {
@@ -735,6 +771,10 @@ document.querySelector("#detail-export-excel").addEventListener("click", async (
   if (button.disabled) return;
   const params = new URLSearchParams();
   if (selectedDashboardLine) params.set("line", selectedDashboardLine);
+  const from = document.querySelector("#detail-date-from").value;
+  const to = document.querySelector("#detail-date-to").value;
+  if (from) params.set("date_from", from);
+  if (to) params.set("date_to", to);
   ["project", "version", "coiffe", "reference"].forEach(field => {
     if (dashboardFilters[field]) params.set(field, dashboardFilters[field]);
   });
@@ -955,6 +995,8 @@ document.querySelector(".stock-board-table").addEventListener("click", async (ev
   const project = dashboardFilters.project;
   const line = dashboardSource.selectedLine;
   const params = new URLSearchParams({ coiffe, version, status });
+  if (document.querySelector("#dashboard-date-from").value) params.set("date_from", document.querySelector("#dashboard-date-from").value);
+  if (document.querySelector("#dashboard-date-to").value) params.set("date_to", document.querySelector("#dashboard-date-to").value);
   if (project) params.set("project", project);
   if (line) params.set("line", line);
 
@@ -1676,6 +1718,8 @@ document.querySelector("#export-dashboard-ppt").addEventListener("click", async 
     Object.entries(filters).forEach(([key, value]) => {
       if (value) params.set(key, value);
     });
+    if (document.querySelector("#dashboard-date-from").value) params.set("date_from", document.querySelector("#dashboard-date-from").value);
+    if (document.querySelector("#dashboard-date-to").value) params.set("date_to", document.querySelector("#dashboard-date-to").value);
     const response = await fetch(
       `/api/dashboard/report.pptx${params.toString() ? `?${params}` : ""}`,
       { headers: { "Authorization": `Bearer ${token}` } }
@@ -2120,10 +2164,10 @@ async function exportLabelPdf(button) {
   }
 }
 
-async function reprintLabel(labelId, correction = null) {
+async function reprintLabel(labelId, correction = null, remainingStock = false) {
   const printUser = currentUser;
   const printer = await loadPrinterConfigForConfirmation();
-  if (!printer || printUser !== currentUser) return;
+  if (!printer || printUser !== currentUser) return false;
   const { direct: physicalAvailable, selectedPrinterId } = printer;
   let printerId = selectedPrinterId;
   if (!printerId) {
@@ -2139,7 +2183,7 @@ async function reprintLabel(labelId, correction = null) {
     </div>
   `;
     const decision = await confirmPrint(dialog);
-    if (!decision.confirmed) return;
+    if (!decision.confirmed) return false;
     printerId = decision.printerId;
   }
   const direct = printerId !== PDF_PRINTER_ID;
@@ -2151,6 +2195,7 @@ async function reprintLabel(labelId, correction = null) {
         preserve: true,
         direct,
         printerId,
+        remainingStock,
         ...(correction ? { correction } : {}),
       }),
     });
@@ -2159,13 +2204,15 @@ async function reprintLabel(labelId, correction = null) {
       const result = await response.json();
       showToast(`Étiquette envoyée à ${result.printer} — ${result.id}`);
       loadPrintedLabels();
-      return;
+      return true;
     }
     await downloadLabelPdf(response, `duplicata-${labelId}`);
     showToast("Duplicata A5 enregistré en PDF");
     loadPrintedLabels();
+    return true;
   } catch (error) {
-    showAlert(error.message, "error");
+    await showAlert(error.message, "error");
+    return false;
   }
 }
 
@@ -2509,8 +2556,8 @@ document.querySelector("#scan-entry-status").addEventListener("change", () => {
   activeStockScanInput().focus();
 });
 
-function setScanFeedback(type, message) {
-  if (type === "success" || type === "error") showAlert(message, type);
+function setScanFeedback(type, message, silent = false) {
+  if (!silent && (type === "success" || type === "error")) showAlert(message, type);
   scanFeedback.className = `scan-feedback ${type}`;
   scanFeedback.textContent = message;
   const submitButton = document.querySelector(".scan-submit");
@@ -2646,23 +2693,39 @@ function updateExitReceiverDisplay() {
     : "Modifier le réceptionnaire";
 }
 
-async function requestStockExitReceiver() {
+async function requestStockExitReceiver(availableQuantity = null, labelId = "") {
   const previous = stockExitReceiver;
   const result = await Swal.fire({
-    icon: "question",
-    title: "Réceptionnaire du stock",
-    html: '<p>Veuillez saisir le nom et le matricule du réceptionnaire.</p>' +
-      '<input id="exit-receiver-name" class="swal2-input" placeholder="Nom complet" maxlength="150" autocomplete="off">' +
-      '<input id="exit-receiver-matricule" class="swal2-input" placeholder="Matricule" maxlength="50" autocomplete="off">',
+    title: availableQuantity == null ? "Réceptionnaire du stock" : "Sortie couture",
+    customClass: { popup: "exit-dialog", title: "exit-dialog-title", htmlContainer: "exit-dialog-content", actions: "exit-dialog-actions", confirmButton: "exit-dialog-confirm", cancelButton: "exit-dialog-cancel", validationMessage: "exit-dialog-validation" },
+    html: `<p class="exit-dialog-intro">${availableQuantity == null ? "Renseignez les informations du réceptionnaire." : "Renseignez le réceptionnaire et la quantité à transférer."}</p>
+      ${availableQuantity == null ? "" : `<div class="exit-dialog-summary"><div><span>ÉTIQUETTE</span><strong>${escapeHtml(labelId)}</strong></div><div><span>DISPONIBLE</span><strong>${availableQuantity} <small>pièces</small></strong></div></div>`}
+      <div class="exit-dialog-fields">
+        <label for="exit-receiver-name">Nom du réceptionnaire <span>*</span><input id="exit-receiver-name" placeholder="Saisir le nom complet" maxlength="150" autocomplete="off"></label>
+        <label for="exit-receiver-matricule">Matricule <span>*</span><input id="exit-receiver-matricule" placeholder="Saisir le matricule" maxlength="50" autocomplete="off"></label>
+        ${availableQuantity == null ? "" : `<label for="exit-quantity">Quantité à sortir <span>*</span><input id="exit-quantity" type="number" inputmode="numeric" min="1" max="${availableQuantity}" step="1" value="${availableQuantity}" aria-describedby="exit-quantity-help"><small id="exit-quantity-help">Entre 1 et ${availableQuantity} pièces</small></label>
+        <div class="exit-dialog-remaining" role="status"><span>Stock restant après sortie</span><strong id="exit-remaining">0 pièce</strong></div>`}
+      </div>`,
     showCancelButton: true,
-    confirmButtonText: "Confirmer",
+    confirmButtonText: availableQuantity == null ? "Enregistrer" : "Confirmer la sortie",
     cancelButtonText: "Annuler",
     confirmButtonColor: "#15803d",
     focusConfirm: false,
     didOpen: () => {
-      Swal.getPopup().querySelector("#exit-receiver-name").value = previous?.name || "";
-      Swal.getPopup().querySelector("#exit-receiver-matricule").value = previous?.matricule || "";
-      Swal.getPopup().querySelector("#exit-receiver-name").focus();
+      const popup = Swal.getPopup();
+      popup.querySelector("#exit-receiver-name").value = previous?.name || "";
+      popup.querySelector("#exit-receiver-matricule").value = previous?.matricule || "";
+      const input = popup.querySelector("#exit-quantity");
+      if (input) {
+        input.addEventListener("input", () => {
+          const value = Number(input.value);
+          const valid = input.value.trim() !== "" && Number.isInteger(value) && value >= 1 && value <= availableQuantity;
+          const remaining = valid ? availableQuantity - value : null;
+          popup.querySelector("#exit-remaining").textContent = remaining == null ? "—" : `${remaining} pièce${remaining === 1 ? "" : "s"}`;
+          Swal.resetValidationMessage();
+        });
+      }
+      popup.querySelector("#exit-receiver-name").focus();
     },
     preConfirm: () => {
       const popup = Swal.getPopup();
@@ -2672,13 +2735,18 @@ async function requestStockExitReceiver() {
         Swal.showValidationMessage("Veuillez renseigner le nom et le matricule.");
         return false;
       }
-      return { name, matricule };
+      const quantity = availableQuantity == null ? null : Number(popup.querySelector("#exit-quantity").value);
+      if (availableQuantity != null && (!Number.isInteger(quantity) || quantity < 1 || quantity > availableQuantity)) {
+        Swal.showValidationMessage(`Saisissez une quantité entière entre 1 et ${availableQuantity}.`);
+        return false;
+      }
+      return { name, matricule, quantity };
     }
   });
   if (!result.isConfirmed) return false;
-  stockExitReceiver = result.value;
+  stockExitReceiver = { name: result.value.name, matricule: result.value.matricule };
   updateExitReceiverDisplay();
-  return true;
+  return result.value;
 }
 
 document.querySelector("#change-exit-receiver")?.addEventListener("click", async () => {
@@ -2696,23 +2764,32 @@ async function processStockScan(code, mode, processingStatus, emplacement) {
   const scanUser = currentUser;
   try {
     if (scanUser !== currentUser || scanMode !== mode) return false;
-    const sendScan = () => {
+    const sendScan = (exit = null) => {
       const body = { code, mode, emplacement };
       if (mode === "SORTIE" && stockExitReceiver) body.receiver = stockExitReceiver;
+      if (exit) Object.assign(body, exit);
       if (processingStatus) body.processingStatus = processingStatus;
       return api("/api/scans", { method: "POST", body: JSON.stringify(body) });
     };
     let result;
-    try {
-      result = await sendScan();
-    } catch (error) {
-      if (mode === "SORTIE" && error.message.includes("réceptionnaire")) {
-        if (!await requestStockExitReceiver()) return false;
-        if (scanUser !== currentUser || scanMode !== mode) return false;
-        result = await sendScan();
-      } else {
+    if (mode === "SORTIE") {
+      let preview;
+      try {
+        preview = await api(`/api/scans/exit-preview/${encodeURIComponent(code)}`, { cache: "no-store" });
+      } catch (error) {
+        if (error.message === "Erreur HTTP 404" || error.message === "Erreur HTTP 405") {
+          throw new Error("La mise à jour du serveur est nécessaire avant d'effectuer une sortie avec quantité.");
+        }
         throw error;
       }
+      if (!preview || !preview.quantityRequired || !Number.isInteger(preview.availableQuantity) || preview.availableQuantity < 1) {
+        throw new Error("La quantité disponible n'a pas pu être vérifiée. Vérifiez que le serveur est à jour. Aucune sortie n'a été effectuée.");
+      }
+      const decision = await requestStockExitReceiver(preview.availableQuantity, code);
+      if (!decision || scanUser !== currentUser || scanMode !== mode) return false;
+      result = await sendScan({ exitQuantity: decision.quantity, expectedQuantity: preview.availableQuantity });
+    } else {
+      result = await sendScan();
     }
     if (scanUser !== currentUser || document.querySelector("#scan-section").hidden) return false;
     if (result.locationRequired) {
@@ -2725,7 +2802,7 @@ async function processStockScan(code, mode, processingStatus, emplacement) {
       return false;
     }
     if (emplacement) cancelPendingStockEntry();
-    setScanFeedback("success", result.message);
+    setScanFeedback("success", result.message, Boolean(result.partialExit));
     document.querySelector("#scanner-status-text").textContent = result.message;
     if (result.label) {
       const processingStatusLabel = result.processingStatusLabel ||
@@ -2741,7 +2818,8 @@ async function processStockScan(code, mode, processingStatus, emplacement) {
             <tr><th>Projet</th><td>${escapeHtml(result.label.project)}</td></tr>
             <tr><th>Référence</th><td>${escapeHtml(result.label.reference)}</td></tr>
             <tr><th>Coiffe</th><td>${escapeHtml(result.label.coiffe)}</td></tr>
-            <tr><th>Quantité</th><td>${Number(result.quantity) || "—"}</td></tr>
+            <tr><th>${mode === "SORTIE" ? "Quantité sortie" : "Quantité"}</th><td>${Number(result.quantity) || "-"}</td></tr>
+            ${result.partialExit ? `<tr><th>Quantité restante</th><td>${result.remainingQuantity}</td></tr>` : ""}
             <tr><th>Emplacement</th><td>${escapeHtml(result.emplacement ?? "—")}</td></tr>
             <tr>
               <th>Statut</th>
@@ -2751,6 +2829,7 @@ async function processStockScan(code, mode, processingStatus, emplacement) {
             <tr class="scan-result-id"><th>ID unique</th><td>${escapeHtml(result.label.id)}</td></tr>
           </tbody>
         </table>
+        ${result.partialExit ? `<button type="button" class="secondary" data-reprint-remaining="${escapeAttribute(result.label.id)}">Réimprimer l'étiquette restante</button>` : ""}
         ${result.status || result.processingStatus ? `
           <button type="button" class="scanner-status-change" data-change-status="${escapeHtml(result.label.id)}"
                   data-current-status="${escapeHtml(result.processingStatus || "EN_COURS")}"
@@ -2758,6 +2837,11 @@ async function processStockScan(code, mode, processingStatus, emplacement) {
             Modifier le statut
           </button>` : ""}
       `;
+    }
+    if (result.partialExit) {
+      await showAlert(`${result.message} Réimprimez l'étiquette avec le même identifiant et remplacez l'ancienne étiquette sur le chariot.`, "success");
+      const printed = await reprintLabel(code, null, true);
+      if (!printed) await showAlert("La sortie est enregistrée. L'étiquette du stock restant n'a pas été réimprimée. Utilisez le bouton « Réimprimer l'étiquette restante ».", "warning");
     }
     return true;
   } catch (error) {
@@ -2778,6 +2862,11 @@ async function processStockScan(code, mode, processingStatus, emplacement) {
 
 ["#scanner-result-details", "#scan-history-list", "#stock-cell-labels", "#location-detail-body"].forEach((selector) => {
   document.querySelector(selector).addEventListener("click", (event) => {
+    const reprint = event.target.closest("[data-reprint-remaining]");
+    if (reprint) {
+      runPrintRequest(() => reprintLabel(reprint.dataset.reprintRemaining, null, true));
+      return;
+    }
     const button = event.target.closest("[data-change-status]");
     if (!button) return;
     openStatusChangeDialog(

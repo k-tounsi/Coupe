@@ -8,6 +8,29 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 .swal2-container { z-index: 2147483647 !important; }
+.swal2-popup.exit-dialog { width: min(560px, calc(100vw - 24px)); padding: 25px; border-radius: 20px; box-shadow: 0 24px 70px #071d1880; text-align: left; }
+.exit-dialog .exit-dialog-title { padding: 0; color: #153b30; font-size: 24px; font-weight: 800; text-align: left; }
+.exit-dialog .exit-dialog-content { overflow: visible; margin: 0; padding: 0; text-align: left; }
+.exit-dialog-intro { margin: 7px 0 18px; color: #687e74; font-size: 13px; line-height: 1.45; }
+.exit-dialog-summary { display: grid; grid-template-columns: 1.4fr 1fr; gap: 10px; margin-bottom: 19px; padding: 14px 16px; border: 1px solid #cfe8da; border-radius: 12px; background: #effaf3; }
+.exit-dialog-summary > div { display: grid; gap: 5px; min-width: 0; }
+.exit-dialog-summary span { color: #71897a; font-size: 10px; font-weight: 800; letter-spacing: .08em; }
+.exit-dialog-summary strong { overflow-wrap: anywhere; color: #176444; font-size: 16px; }
+.exit-dialog-summary strong small { font-size: 11px; font-weight: 600; }
+.exit-dialog-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.exit-dialog-fields label { display: block; min-width: 0; color: #314d40; font-size: 12px; font-weight: 750; }
+.exit-dialog-fields label:first-child { grid-column: 1 / -1; }
+.exit-dialog-fields label > span { color: #bd3229; }
+.exit-dialog-fields input { display: block; width: 100%; min-height: 46px; margin: 6px 0 0; padding: 10px 12px; border: 1px solid #c9d8d0; border-radius: 9px; background: #fff; color: #16382b; box-shadow: none; font-size: 15px; font-weight: 500; }
+.exit-dialog-fields input:focus { border-color: #188557; outline: 3px solid #b5ead1; outline-offset: 1px; }
+.exit-dialog-fields label > small { display: block; margin-top: 5px; color: #71867b; font-size: 11px; font-weight: 500; }
+.exit-dialog-remaining { grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 15px; border: 1px solid #d9e9f1; border-radius: 10px; background: #f1f8fb; color: #496478; font-size: 12px; }
+.exit-dialog-remaining strong { color: #165b70; font-size: 17px; }
+.exit-dialog .exit-dialog-actions { display: flex; flex-direction: row-reverse; justify-content: flex-start; gap: 9px; margin: 22px 0 0; }
+.exit-dialog .exit-dialog-actions button { min-height: 44px; margin: 0; padding: 10px 18px; border-radius: 9px; font-size: 13px; font-weight: 750; }
+.exit-dialog .exit-dialog-cancel { background: #eef3f0; color: #355448; }
+.exit-dialog .exit-dialog-validation { margin: 14px 0 0; border-radius: 9px; background: #fff2f0; color: #a63229; font-size: 12px; }
+@media (max-width: 450px) { .exit-dialog-fields { grid-template-columns: 1fr; } .exit-dialog-fields label:first-child, .exit-dialog-remaining { grid-column: auto; } .exit-dialog .exit-dialog-actions button { flex: 1; } }
 body { margin: 0; min-width: 0; min-height: 100vh; }
 button, input, select, textarea { font: inherit; }
 
@@ -257,7 +280,16 @@ button.secondary { background: #e9eef5; color: #334155; }
 .user-box span { color: #64748b; font-size: 12px; }
 .user-box #logout-button { border: 1px solid #0b5736; background: #fff; color: #0b5736; font-weight: 800; }
 .user-box #logout-button:hover { background: #eaf7ef; }
-.detail-page-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-bottom: 10px; }
+.detail-page-actions { display: flex; flex-wrap: wrap; align-items: end; justify-content: flex-end; gap: 8px; margin-bottom: 10px; }
+.detail-date-filters { display: flex; flex-wrap: wrap; flex: 1 1 360px; gap: 10px; margin-right: auto; }
+.detail-date-filters label { flex: 1 1 150px; max-width: 230px; }
+.detail-date-filters input { width: 100%; min-width: 0; }
+.dashboard-date-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; padding: 10px 14px; border: 1px solid #d7e8df; border-radius: 12px; background: #f5fbf8; }
+.dashboard-date-filters label { flex: 0 1 185px; min-width: 135px; color: #32584a; }
+.dashboard-date-filters input { width: 100%; min-width: 0; }
+.dashboard-date-filters small { align-self: center; color: #617a6f; font-size: 11px; }
+@media (max-width: 600px) { .dashboard-date-filters label { flex: 1 1 135px; } .dashboard-date-filters small { flex-basis: 100%; } }
+@media (max-width: 600px) { .detail-date-filters { flex-basis: 100%; } .detail-date-filters label { max-width: none; } }
 
 .module-section { display: block; }
 .module-section[hidden] { display: none; }

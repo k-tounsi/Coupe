@@ -269,6 +269,11 @@ def init_db():
                 )
                 """
             )
+            cur.execute("""
+                ALTER TABLE mouvements_logs ADD COLUMN IF NOT EXISTS quantite_mouvement INTEGER;
+                ALTER TABLE mouvements_logs ADD COLUMN IF NOT EXISTS recepteur_nom TEXT;
+                ALTER TABLE mouvements_logs ADD COLUMN IF NOT EXISTS recepteur_matricule TEXT;
+            """)
 
             cur.execute(
                 """
@@ -1731,7 +1736,7 @@ def reprint_label(user, id_unique):
             )
             pdf = build_label_pdf(
                 label, [label["quantite"]], [printed_id], page_format,
-                duplicate=True, chariot=label.get("numero_chariot"),
+                duplicate=not bool(data.get("remainingStock")), chariot=label.get("numero_chariot"),
                 printed_by=user["nom_complet"],
             )
             if direct:
@@ -1805,11 +1810,11 @@ def scan_history(user):
                        m.message,
                        m.date_heure,
                        m.operateur,
-                       e.recepteur_nom,
-                       e.recepteur_matricule,
+                       COALESCE(m.recepteur_nom, e.recepteur_nom) AS recepteur_nom,
+                       COALESCE(m.recepteur_matricule, e.recepteur_matricule) AS recepteur_matricule,
                        e.etat_traitement,
                        COALESCE(e.description_statut, '') AS description_statut,
-                       e.quantite,
+                       COALESCE(m.quantite_mouvement, e.quantite) AS quantite,
                        a.projet,
                        a.reference,
                        a.coiffe
@@ -1867,9 +1872,10 @@ def export_scan_history(user):
             cur.execute(
                 """
                 SELECT m.date_heure, m.type_action, m.id_unique, a.projet,
-                       a.reference, a.coiffe, e.quantite, e.etat_traitement,
+                       a.reference, a.coiffe, COALESCE(m.quantite_mouvement, e.quantite) AS quantite, e.etat_traitement,
                        COALESCE(e.description_statut, '') AS description_statut,
-                       m.message, m.operateur, e.recepteur_nom, e.recepteur_matricule
+                       m.message, m.operateur, COALESCE(m.recepteur_nom, e.recepteur_nom) AS recepteur_nom,
+                       COALESCE(m.recepteur_matricule, e.recepteur_matricule) AS recepteur_matricule
                 FROM mouvements_logs m
                 LEFT JOIN etiquettes_unites e ON e.id = m.etiquette_id
                 LEFT JOIN articles_referentiel a ON a.id = e.article_id
@@ -1967,6 +1973,37 @@ def validate_stock_location_status(cur, location, status, exclude_id=None):
     return None
 
 
+@app.get("/api/scans/exit-preview/<id_unique>")
+@require_auth
+def exit_scan_preview(user, id_unique):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT e.statut, e.quantite, e.date_sortie, e.emplacement, e.emplacement_bloque,
+                   e.operateur_sortie, e.recepteur_nom, e.recepteur_matricule, a.reference
+            FROM etiquettes_unites e JOIN articles_referentiel a ON a.id = e.article_id
+            WHERE e.id_unique = %s
+        """, (id_unique,))
+        label = cur.fetchone()
+        if not label:
+            return jsonify({"error": "Code-barres non reconnu par le système."}), 404
+        if label["statut"] == "SORTIE":
+            return jsonify({"error": "Cette étiquette est déjà sortie du stock.", "status": "SORTIE",
+                            "message": "Cette étiquette est déjà sortie du stock.",
+                            "emetteur": label.get("operateur_sortie"), "recepteurNom": label.get("recepteur_nom"),
+                            "recepteurMatricule": label.get("recepteur_matricule")}), 409
+        if label["statut"] == "IMPRIMEE":
+            return jsonify({"error": "Cette étiquette est imprimée mais son entrée en stock n'a pas encore été enregistrée. Sélectionnez « Entrée magasin » et scannez son emplacement avant la sortie."}), 409
+        if label["statut"] == "ANNULEE":
+            return jsonify({"error": "Cette étiquette a été annulée et ne peut pas être sortie."}), 409
+        if label["statut"] != "EN_STOCK":
+            return jsonify({"error": f"Sortie impossible : statut de l'étiquette : {label['statut']}."}), 409
+        if label["emplacement_bloque"] or (label["emplacement"] and
+                stock_location_is_blocked(cur, normalize_stock_location(label["emplacement"]))):
+            return jsonify({"error": "Sortie couture refusée : emplacement bloqué par l'administrateur."}), 409
+        return jsonify({"quantityRequired": True, "availableQuantity": label["quantite"],
+                        "id": id_unique, "reference": label["reference"]})
+
+
 @app.post("/api/scans")
 @require_auth
 def scan(user):
@@ -2034,6 +2071,10 @@ def scan(user):
                     "recepteurMatricule": label.get("recepteur_matricule") or "—",
                 }
                 return jsonify(result), 409
+
+            if mode == "SORTIE" and label["statut"] == "EN_STOCK" and data.get("exitQuantity") is None:
+                return jsonify({"quantityRequired": True, "availableQuantity": label["quantite"],
+                                "id": unique_id, "reference": label["reference"]})
 
             if mode == "SORTIE" and (not receiver_name or not receiver_matricule
                                      or len(receiver_name) > 150 or len(receiver_matricule) > 50):
@@ -2152,9 +2193,27 @@ def scan(user):
                             (label["id"], unique_id, "Sortie couture refusée : emplacement bloqué par l’administrateur", user["nom_complet"]),
                         )
                         return jsonify({"error": "Sortie couture refusée : emplacement bloqué par l’administrateur."}), 409
+                    quantity = data.get("exitQuantity")
+                    expected_quantity = data.get("expectedQuantity")
+                    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
+                        return jsonify({"error": "La quantité à sortir doit être un entier positif."}), 400
+                    if isinstance(expected_quantity, bool) or not isinstance(expected_quantity, int) or expected_quantity != label["quantite"]:
+                        return jsonify({"error": "La quantité en stock a changé. Scannez de nouveau l'étiquette."}), 409
+                    if quantity > label["quantite"]:
+                        return jsonify({"error": f"Quantité disponible : {label['quantite']}."}), 400
+                    remaining = label["quantite"] - quantity
+                    # Preserve quantities on earlier events before changing the current label.
+                    cur.execute("""
+                        UPDATE mouvements_logs SET quantite_mouvement = %s
+                        WHERE etiquette_id = %s AND quantite_mouvement IS NULL
+                          AND type_action IN ('ENTREE', 'SORTIE')
+                    """, (label["quantite"], label["id"]))
                     released_location = label.get("emplacement")
-                    release_note = f" — Emplacement {released_location} libéré" if released_location else ""
-                    cur.execute(
+                    release_note = f" - Emplacement {released_location} libéré" if released_location and not remaining else ""
+                    if remaining:
+                        cur.execute("UPDATE etiquettes_unites SET quantite = %s WHERE id = %s", (remaining, label["id"]))
+                    else:
+                        cur.execute(
                         """
                         UPDATE etiquettes_unites
                         SET statut = 'SORTIE', date_sortie = %s, operateur_sortie = %s,
@@ -2167,10 +2226,10 @@ def scan(user):
                     cur.execute(
                         """
                         INSERT INTO mouvements_logs
-                            (etiquette_id, id_unique, type_action, message, operateur)
-                        VALUES (%s, %s, 'SORTIE', %s, %s)
+                            (etiquette_id, id_unique, type_action, message, operateur, quantite_mouvement, recepteur_nom, recepteur_matricule)
+                        VALUES (%s, %s, 'SORTIE', %s, %s, %s, %s, %s)
                         """,
-                        (label["id"], unique_id, f"Sortie validée - Réceptionnaire : {receiver_name} ({receiver_matricule})" + release_note, user["nom_complet"]),
+                        (label["id"], unique_id, f"Sortie de {quantity} - Reste {remaining} - Réceptionnaire : {receiver_name} ({receiver_matricule})" + release_note, user["nom_complet"], quantity, receiver_name, receiver_matricule),
                     )
                     processing_status = label.get("etat_traitement") or "EN_COURS"
                     processing_status_labels = {
@@ -2180,13 +2239,15 @@ def scan(user):
                     }
                     result = {
                         "valid": True,
-                        "status": "SORTIE",
+                        "status": "EN_STOCK" if remaining else "SORTIE",
+                        "remainingQuantity": remaining,
+                        "partialExit": remaining > 0,
                         "processingStatus": processing_status,
                         "processingStatusLabel": processing_status_labels.get(processing_status, "En cours de traitement"),
                         "statusDescription": label.get("description_statut") or "",
-                        "message": f"Sortie validée — stock -{label['quantite']}" + release_note,
+                        "message": f"Sortie validée : {quantity} pièce(s). Reste en stock : {remaining}." + release_note,
                         "emplacement": released_location,
-                        "quantity": label["quantite"],
+                        "quantity": quantity,
                         "label": {
                             "id": unique_id,
                             "project": label["projet"],
@@ -2575,6 +2636,10 @@ def dashboard(user):
     version = clean_text(request.args.get("version"))
     coiffe = clean_text(request.args.get("coiffe"))
     reference = clean_text(request.args.get("reference"))
+    date_from = clean_text(request.args.get("date_from"))
+    date_to = clean_text(request.args.get("date_to"))
+    if not valid_history_dates(date_from, date_to):
+        return jsonify({"error": "Période de dates invalide."}), 400
     with get_connection() as conn:
         with conn.cursor() as cur:
             params = []
@@ -2606,6 +2671,8 @@ def dashboard(user):
                        COALESCE(SUM(CASE WHEN e.statut = 'EN_STOCK' AND COALESCE(e.etat_traitement, 'EN_COURS') = 'EN_COURS' THEN e.quantite ELSE 0 END), 0) AS in_progress_pieces
                 FROM articles_referentiel a
                 LEFT JOIN etiquettes_unites e ON e.article_id = a.id
+                    AND (%s = '' OR e.date_entree::date >= NULLIF(%s, '')::date)
+                    AND (%s = '' OR e.date_entree::date <= NULLIF(%s, '')::date)
                 WHERE 1 = 1 {line_filter}
                 GROUP BY a.id
                 ORDER BY
@@ -2616,7 +2683,7 @@ def dashboard(user):
                     END,
                     stock_pieces ASC
                 """,
-                tuple(params),
+                (date_from, date_from, date_to, date_to, *params),
             )
             references = cur.fetchall()
 
@@ -2649,8 +2716,10 @@ def dashboard(user):
                 FROM etiquettes_unites e
                 JOIN articles_referentiel a ON a.id = e.article_id
                 WHERE 1 = 1 {line_filter.replace("a.", "a.")}
+                  AND (%s = '' OR e.date_entree::date >= NULLIF(%s, '')::date)
+                  AND (%s = '' OR e.date_entree::date <= NULLIF(%s, '')::date)
                 """,
-                tuple(params),
+                (*params, date_from, date_from, date_to, date_to),
             )
             totals = cur.fetchone()
 
@@ -2726,6 +2795,10 @@ def dashboard(user):
 @app.get("/api/dashboard/stock-details.xlsx")
 @require_auth
 def export_stock_details(user):
+    date_from = clean_text(request.args.get("date_from"))
+    date_to = clean_text(request.args.get("date_to"))
+    if not valid_history_dates(date_from, date_to):
+        return jsonify({"error": "Période de dates invalide."}), 400
     result = dashboard.__wrapped__(user).get_json()
     references = result["references"]
     article_ids = [row["id"] for row in references]
@@ -2741,12 +2814,23 @@ def export_stock_details(user):
                 FROM etiquettes_unites e
                 JOIN articles_referentiel a ON a.id = e.article_id
                 WHERE e.statut = 'EN_STOCK' AND e.article_id = ANY(%s)
+                  AND (%s = '' OR e.date_entree::date >= NULLIF(%s, '')::date)
+                  AND (%s = '' OR e.date_entree::date <= NULLIF(%s, '')::date)
                 ORDER BY a.projet, a.reference, e.date_entree ASC NULLS LAST, e.id
-                """, (article_ids,)
+                """, (article_ids, date_from, date_from, date_to, date_to)
             )
             labels = cur.fetchall()
 
     workbook = Workbook()
+    workbook.properties.description = f"Stock actuel, date d'entrée du {date_from or 'début'} au {date_to or 'jour courant'}. Seuils comparés aux quantités de la sélection."
+    info = workbook.create_sheet("Périmètre")
+    info.append(["Critère", "Valeur"])
+    info.append(["Période à partir du", date_from or "Sans limite"])
+    info.append(["Période jusqu'au", date_to or "Sans limite"])
+    for key, title in (("line", "Ligne"), ("project", "Projet"), ("version", "Version"), ("coiffe", "Coiffe"), ("reference", "Référence")):
+        info.append([title, clean_text(request.args.get(key)) or "Tous"])
+    info.append(["Périmètre", "Chariots actuellement en stock selon leur date d'entrée."])
+    info.append(["Seuils", "Comparés aux quantités de la période sélectionnée."])
     summary = workbook.active
     summary.title = "Stock par référence"
     summary.append(["État", "Ligne", "Projet", "Version", "Coiffe", "Référence",
@@ -2771,7 +2855,7 @@ def export_stock_details(user):
                        format_datetime(row["date_entree"]) if row["date_entree"] else "",
                        row["operateur_entree"], format_datetime(row["date_impression"]) if row["date_impression"] else "",
                        row["operateur_impression"]])
-    for sheet in (summary, detail):
+    for sheet in (summary, detail, info):
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = sheet.dimensions
         sheet.row_dimensions[1].height = 26
@@ -2800,6 +2884,10 @@ def dashboard_stock_cell(user):
     coiffe = request.args.get("coiffe")
     version = request.args.get("version")
     status = request.args.get("status")
+    date_from = clean_text(request.args.get("date_from"))
+    date_to = clean_text(request.args.get("date_to"))
+    if not valid_history_dates(date_from, date_to):
+        return jsonify({"error": "Période de dates invalide."}), 400
     if coiffe is None or version is None or status not in ("COMPLET", "INCOMPLET", "EN_COURS"):
         return jsonify({"error": "Sélection de stock invalide."}), 400
 
@@ -2825,9 +2913,11 @@ def dashboard_stock_cell(user):
                   AND e.statut = 'EN_STOCK'
                   AND COALESCE(e.etat_traitement, 'EN_COURS') = %s
                   {" ".join(filters)}
+                  AND (%s = '' OR e.date_entree::date >= NULLIF(%s, '')::date)
+                  AND (%s = '' OR e.date_entree::date <= NULLIF(%s, '')::date)
                 ORDER BY e.date_entree ASC NULLS LAST, e.id ASC
                 """,
-                tuple(params),
+                (*params, date_from, date_from, date_to, date_to),
             )
             return jsonify(cur.fetchall())
 
@@ -2856,6 +2946,10 @@ def stock_locations(user):
 @app.get("/api/dashboard/report.pptx")
 @require_auth
 def dashboard_report(user):
+    date_from = clean_text(request.args.get("date_from"))
+    date_to = clean_text(request.args.get("date_to"))
+    if not valid_history_dates(date_from, date_to):
+        return jsonify({"error": "Période de dates invalide."}), 400
     result = dashboard.__wrapped__(user).get_json()
     references = result["references"]
     presentation = Presentation()
@@ -2877,6 +2971,8 @@ def dashboard_report(user):
     subtitle = slide.shapes.add_textbox(Inches(0.7), Inches(1.0), Inches(12), Inches(0.35))
     subtitle_frame = subtitle.text_frame
     subtitle_frame.text = f"Mis à jour le {datetime.now().strftime('%d/%m/%Y à %H:%M')}"
+    if date_from or date_to:
+        subtitle_frame.text += f" · Entrées du {date_from or 'début'} au {date_to or 'jour courant'}"
     subtitle_frame.paragraphs[0].font.size = Pt(11)
     subtitle_frame.paragraphs[0].font.color.rgb = RGBColor(100, 116, 139)
 

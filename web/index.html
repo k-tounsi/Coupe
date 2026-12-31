@@ -14,7 +14,7 @@
     <link rel="icon" type="image/png" href="/sage-favicon.png" />
     <link rel="apple-touch-icon" href="/sage-favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=atelier-19" />
+    <link rel="stylesheet" href="/styles.css?v=atelier-22" />
   </head>
   <body>
     <main id="login-screen" class="login-screen">
@@ -121,6 +121,12 @@
               <button id="export-dashboard-ppt" class="secondary" type="button">Exporter le rapport PPT</button>
             </div>
           </header>
+          <div class="dashboard-date-filters">
+            <label for="dashboard-date-from">Date début<input id="dashboard-date-from" type="date" /></label>
+            <label for="dashboard-date-to">Date fin<input id="dashboard-date-to" type="date" /></label>
+            <button id="dashboard-date-reset" class="secondary" type="button">Toutes les dates</button>
+            <small>Chariots actuellement en stock, selon leur date d’entrée.</small>
+          </div>
           <div class="stock-project-picker">
             <span class="eyebrow">Choisir un projet</span>
             <div id="dashboard-project-buttons" class="stock-project-buttons" role="group" aria-label="Choisir un projet"></div>
@@ -146,6 +152,10 @@
 
         <section id="detail-section" class="module-section" hidden>
           <div class="detail-page-actions">
+            <div class="detail-date-filters">
+              <label for="detail-date-from">Date début<input id="detail-date-from" type="date" /></label>
+              <label for="detail-date-to">Date fin<input id="detail-date-to" type="date" /></label>
+            </div>
             <button id="detail-export-excel" type="button">Exporter le détail Excel</button>
             <button id="detail-back-dashboard" class="secondary" type="button">Retour au tableau de bord</button>
           </div>
@@ -164,6 +174,7 @@
               <label>Coiffe<select id="detail-coiffe"><option value="">Toutes les coiffes</option></select></label>
               <label>Référence<select id="detail-reference"><option value="">Toutes les références</option></select></label>
             </div>
+            <p class="section-description">La période concerne les dates d’entrée des chariots actuellement en stock. Les seuils sont comparés aux quantités de la période sélectionnée.</p>
           </div>
           <div id="detail-kpis" class="kpis dashboard-kpis"></div>
           <div class="detail-analytics">
@@ -1227,6 +1238,6 @@
 
     <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
     <script src="/sweetalert2.all.min.js"></script>
-    <script src="/app.js?v=atelier-23"></script>
+    <script src="/app.js?v=atelier-28"></script>
   </body>
 </html>
