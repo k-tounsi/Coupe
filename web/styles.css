@@ -880,7 +880,7 @@ th { color: #64748b; font-size: 12px; text-transform: uppercase; }
 .label-preview > small { display: block; margin-top: 6px; text-align: center; color: #dc2626; font-weight: 800; }
 .label-preview .label-datetime { color: #475569; font-size: 10px; }
 .printed-labels-card { margin-top: 16px; }
-.printed-labels-tools { display: grid; grid-template-columns: auto minmax(220px, 1fr) auto minmax(180px, 260px); align-items: center; gap: 12px; margin: 12px 0; color: #475569; font-size: 12px; font-weight: 700; }
+.printed-labels-tools { display: grid; grid-template-columns: auto minmax(180px, 1fr) auto minmax(150px, 240px) auto; align-items: center; gap: 12px; margin: 12px 0; color: #475569; font-size: 12px; font-weight: 700; }
 .printed-labels-tools input { width: 100%; }
 .printed-labels-pagination { margin-top: 10px; }
 .printed-labels-pagination #printed-labels-page-controls { display: flex; gap: 8px; }

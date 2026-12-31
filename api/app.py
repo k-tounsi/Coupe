@@ -1555,10 +1555,6 @@ def build_label_pdf(
 @app.get("/api/labels")
 @require_auth
 def list_labels(user):
-    try:
-        limit = min(max(int(request.args.get("limit", 200)), 1), 500)
-    except ValueError:
-        return jsonify({"error": "Limite invalide"}), 400
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -1580,9 +1576,7 @@ def list_labels(user):
                 FROM etiquettes_unites e
                 JOIN articles_referentiel a ON a.id = e.article_id
                 ORDER BY e.date_impression DESC
-                LIMIT %s
                 """,
-                (limit,),
             )
             return jsonify(cur.fetchall())
 
@@ -1627,6 +1621,18 @@ def reprint_label(user, id_unique):
     data = request.get_json(silent=True) or {}
     preserve = bool(data.get("preserve", True))
     printer_id = data.get("printerId")
+    correction = data.get("correction")
+    if correction is not None:
+        if not isinstance(correction, dict) or set(correction) != {"quantity", "cart"} or not preserve:
+            return jsonify({"error": "Correction invalide"}), 400
+        try:
+            corrected_quantity = parse_print_quantity(correction["quantity"])
+            cart_text = str(correction["cart"]).strip()
+            if not cart_text.isascii() or not cart_text.isdigit() or len(cart_text) > 18:
+                raise ValueError("Numéro de chariot invalide")
+            corrected_cart = int(cart_text)
+        except (ValueError, TypeError) as error:
+            return jsonify({"error": str(error)}), 400
     direct = bool(data.get("direct")) and printer_id != PDF_PRINTER_ID
     try:
         print_role = get_print_role(user["role"], printer_id)
@@ -1640,12 +1646,15 @@ def reprint_label(user, id_unique):
                 FROM etiquettes_unites e
                 JOIN articles_referentiel a ON a.id = e.article_id
                 WHERE e.id_unique = %s
+                FOR UPDATE OF e
                 """,
                 (id_unique,),
             )
             label = cur.fetchone()
             if not label:
                 return jsonify({"error": "Étiquette inconnue"}), 404
+            if label["statut"] == "ANNULEE":
+                return jsonify({"error": "Cette étiquette a été supprimée."}), 409
 
             cur.execute(
                 """
@@ -1669,6 +1678,19 @@ def reprint_label(user, id_unique):
                     "HP LaserJet Pro M404dn",
                 ):
                     return jsonify({"error": "Modèle d'imprimante non pris en charge"}), 409
+
+            if correction is not None:
+                if label["statut"] != "IMPRIMEE" or label.get("date_entree") or label.get("date_sortie"):
+                    return jsonify({"error": "Cette étiquette a déjà été utilisée dans un mouvement de stock."}), 409
+                old_quantity, old_cart = label["quantite"], label.get("numero_chariot")
+                cur.execute("UPDATE etiquettes_unites SET quantite = %s, numero_chariot = %s WHERE id = %s",
+                            (corrected_quantity, corrected_cart, label["id"]))
+                label["quantite"], label["numero_chariot"] = corrected_quantity, corrected_cart
+                cur.execute(
+                    "INSERT INTO mouvements_logs (etiquette_id, id_unique, type_action, message, operateur) VALUES (%s, %s, 'CORRECTION_ETIQUETTE', %s, %s)",
+                    (label["id"], id_unique, f"Quantité : {old_quantity} → {corrected_quantity}, chariot : {old_cart} → {corrected_cart}", user["nom_complet"]),
+                )
+
 
             if preserve:
                 printed_id = label["id_unique"]
@@ -1737,6 +1759,23 @@ def reprint_label(user, id_unique):
         as_attachment=True,
         download_name=f"duplicata-{printed_id}.pdf",
     )
+
+
+@app.delete("/api/labels/<id_unique>")
+@require_auth
+def delete_label(user, id_unique):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, statut, date_entree, date_sortie FROM etiquettes_unites WHERE id_unique = %s FOR UPDATE", (id_unique,))
+            label = cur.fetchone()
+            if not label:
+                return jsonify({"error": "Étiquette inconnue"}), 404
+            if label["statut"] != "IMPRIMEE" or label["date_entree"] or label["date_sortie"]:
+                return jsonify({"error": "Cette étiquette ne peut pas être supprimée car elle a déjà été utilisée ou annulée."}), 409
+            cur.execute("UPDATE etiquettes_unites SET statut = 'ANNULEE' WHERE id = %s", (label["id"],))
+            cur.execute("INSERT INTO mouvements_logs (etiquette_id, id_unique, type_action, message, operateur) VALUES (%s, %s, 'SUPPRESSION_ETIQUETTE', %s, %s)",
+                        (label["id"], id_unique, "Étiquette annulée depuis l'historique", user["nom_complet"]))
+    return jsonify({"status": "deleted"})
 
 
 @app.get("/api/scans/history")

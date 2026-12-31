@@ -1706,16 +1706,20 @@ let printedLabelRows = [];
 let printedLabelsPage = 1;
 const PRINTED_LABELS_PAGE_SIZE = 12;
 
-function renderPrintedLabels() {
-  const tbody = document.querySelector("#printed-labels-list");
+function filteredPrintedLabels() {
   const query = document.querySelector("#printed-labels-search").value.trim().toLocaleLowerCase("fr");
   const selectedProject = document.querySelector("#printed-labels-project").value;
-  const filteredRows = printedLabelRows.filter((row) => [
+  return printedLabelRows.filter((row) => [
     row.id_unique, row.projet, row.version, row.coiffe, row.reference, row.quantite,
     row.format_impression, row.numero_chariot, row.operateur_impression, row.statut,
     formatDateTime(row.date_impression),
   ].some((value) => String(value ?? "").toLocaleLowerCase("fr").includes(query)) &&
     (!selectedProject || row.projet === selectedProject));
+}
+
+function renderPrintedLabels() {
+  const tbody = document.querySelector("#printed-labels-list");
+  const filteredRows = filteredPrintedLabels();
   const pageCount = Math.max(1, Math.ceil(filteredRows.length / PRINTED_LABELS_PAGE_SIZE));
   printedLabelsPage = Math.min(printedLabelsPage, pageCount);
   const start = (printedLabelsPage - 1) * PRINTED_LABELS_PAGE_SIZE;
@@ -1734,7 +1738,9 @@ function renderPrintedLabels() {
         <td>${escapeHtml(row.operateur_impression || "—")}</td>
         <td><span class="status ${row.statut === "SORTIE" ? "alerte" : "normal"}">${escapeHtml(row.statut)}</span></td>
         <td><div class="printed-label-actions">
-          <button class="small" type="button" data-reprint="${escapeHtml(row.id_unique)}">Réimprimer</button>
+          ${row.statut !== "ANNULEE" ? `<button class="small" type="button" data-reprint="${escapeHtml(row.id_unique)}">Réimprimer</button>` : ""}
+          ${row.statut === "IMPRIMEE" ? `<button class="small secondary" type="button" data-edit-label="${escapeAttribute(row.id_unique)}">Modifier</button>
+          <button class="small secondary" type="button" data-delete-label="${escapeAttribute(row.id_unique)}">Supprimer</button>` : ""}
         </div></td>
       </tr>
     `).join("") || '<tr><td colspan="12">Aucune étiquette trouvée.</td></tr>';
@@ -1766,6 +1772,22 @@ async function loadPrintedLabels() {
 }
 
 document.querySelector("#labels-history-refresh").addEventListener("click", loadPrintedLabels);
+document.querySelector("#printed-labels-export").addEventListener("click", () => {
+  const fields = ["id_unique", "date_impression", "projet", "version", "coiffe", "reference", "quantite", "format_impression", "numero_chariot", "operateur_impression", "statut"];
+  const headings = ["ID unique", "Date / heure", "Projet", "Version", "Coiffe", "Référence", "Quantité", "Format", "N° de chariot", "Opérateur", "Statut"];
+  const cell = value => {
+    let text = String(value ?? "");
+    if (/^[\s]*[=+@\-\t\r]/.test(text)) text = "'" + text;
+    return '"' + text.replaceAll('"', '""') + '"';
+  };
+  const rows = filteredPrintedLabels().map(row => fields.map(key => cell(key === "date_impression" ? formatDateTime(row[key]) : row[key])).join(";"));
+  const url = URL.createObjectURL(new Blob(["\ufeff", headings.map(cell).join(";"), "\r\n", rows.join("\r\n")], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "historique-etiquettes.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 document.querySelector("#printed-labels-search").addEventListener("input", () => {
   printedLabelsPage = 1;
   renderPrintedLabels();
@@ -1833,7 +1855,40 @@ async function confirmPrint(dialog) {
   return { confirmed, printerId };
 }
 
-document.querySelector("#printed-labels-list").addEventListener("click", (event) => {
+document.querySelector("#printed-labels-list").addEventListener("click", async (event) => {
+  const editButton = event.target.closest("[data-edit-label]");
+  if (editButton) {
+    const row = printedLabelRows.find(item => item.id_unique === editButton.dataset.editLabel);
+    if (!row) return;
+    const result = await Swal.fire({
+      title: "Modifier l’étiquette",
+      html: `<p>ID conservé : <strong>${escapeHtml(row.id_unique)}</strong></p>
+        <label for="edit-label-quantity">Quantité</label><input id="edit-label-quantity" class="swal2-input" type="number" min="1" max="1000" step="1" value="${escapeAttribute(row.quantite)}">
+        <label for="edit-label-cart">N° de chariot</label><input id="edit-label-cart" class="swal2-input" inputmode="numeric" maxlength="18" value="${escapeAttribute(row.numero_chariot ?? "")}">`,
+      showCancelButton: true, confirmButtonText: "Modifier et réimprimer", cancelButtonText: "Annuler",
+      preConfirm: () => {
+        const quantity = document.querySelector("#edit-label-quantity").value;
+        const cart = document.querySelector("#edit-label-cart").value.trim();
+        if (!/^[0-9]+$/.test(quantity) || Number(quantity) < 1 || Number(quantity) > 1000 || !/^[0-9]{1,18}$/.test(cart)) {
+          Swal.showValidationMessage("Saisissez une quantité de 1 à 1000 et un numéro de chariot numérique.");
+          return false;
+        }
+        return { quantity: Number(quantity), cart };
+      },
+    });
+    if (result.isConfirmed) runPrintRequest(() => reprintLabel(row.id_unique, result.value));
+    return;
+  }
+  const deleteButton = event.target.closest("[data-delete-label]");
+  if (deleteButton) {
+    if (!await confirmAction(`Supprimer l’étiquette ${deleteButton.dataset.deleteLabel} ? Cette action annule l’étiquette.`)) return;
+    try {
+      await api(`/api/labels/${encodeURIComponent(deleteButton.dataset.deleteLabel)}`, { method: "DELETE" });
+      await loadPrintedLabels();
+      showToast("Étiquette supprimée.");
+    } catch (error) { showAlert(error.message, "error"); }
+    return;
+  }
   const pdfButton = event.target.closest("[data-export-label-pdf]");
   if (pdfButton) {
     exportLabelPdf(pdfButton);
@@ -1867,7 +1922,7 @@ async function exportLabelPdf(button) {
   }
 }
 
-async function reprintLabel(labelId) {
+async function reprintLabel(labelId, correction = null) {
   const printUser = currentUser;
   const printer = await loadPrinterConfigForConfirmation();
   if (!printer || printUser !== currentUser) return;
@@ -1898,6 +1953,7 @@ async function reprintLabel(labelId) {
         preserve: true,
         direct,
         printerId,
+        ...(correction ? { correction } : {}),
       }),
     });
     if (!response.ok) throw new Error((await response.json()).error || "Réimpression impossible");
