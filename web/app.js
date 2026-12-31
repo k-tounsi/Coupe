@@ -268,11 +268,6 @@ async function initializeApp() {
     }
     button.hidden = !allowed;
   });
-  if (staffRole) {
-    document.querySelector(".sidebar-guide")?.setAttribute("hidden", "");
-  } else {
-    document.querySelector(".sidebar-guide")?.removeAttribute("hidden");
-  }
   pendingDashboardFilters = readSavedDashboardFilters();
   applySavedDashboardFilters();
   stopIdleTimer();
