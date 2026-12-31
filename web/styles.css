@@ -257,7 +257,7 @@ button.secondary { background: #e9eef5; color: #334155; }
 .user-box span { color: #64748b; font-size: 12px; }
 .user-box #logout-button { border: 1px solid #0b5736; background: #fff; color: #0b5736; font-weight: 800; }
 .user-box #logout-button:hover { background: #eaf7ef; }
-.detail-page-actions { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+.detail-page-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-bottom: 10px; }
 
 .module-section { display: block; }
 .module-section[hidden] { display: none; }

@@ -735,6 +735,35 @@ document.querySelectorAll("[data-open-section]").forEach((button) => {
 });
 
 document.querySelector("#detail-back-dashboard").addEventListener("click", () => setSection("dashboard"));
+document.querySelector("#detail-export-excel").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  if (button.disabled) return;
+  const params = new URLSearchParams();
+  if (selectedDashboardLine) params.set("line", selectedDashboardLine);
+  ["project", "version", "coiffe", "reference"].forEach(field => {
+    if (dashboardFilters[field]) params.set(field, dashboardFilters[field]);
+  });
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/dashboard/stock-details.xlsx?${params}`, {
+      headers: { Authorization: `Bearer ${token}` }, cache: "no-store",
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || "Export Excel impossible.");
+    }
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "details-stock.xlsx";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    showAlert(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
 
 const fullscreenButton = document.querySelector("#fullscreen-dashboard");
 async function toggleDashboardFullscreen() {

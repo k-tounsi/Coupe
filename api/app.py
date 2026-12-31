@@ -26,6 +26,7 @@ import psycopg
 from flask import Flask, Response, g, jsonify, request, send_file
 from psycopg.rows import dict_row
 from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
 from reportlab.graphics.barcode import code128, createBarcodeDrawing
 from reportlab.lib.colors import black, red, HexColor
 from reportlab.lib.pagesizes import A4, landscape
@@ -2720,6 +2721,77 @@ def dashboard(user):
             "references": rows,
         }
     )
+
+
+@app.get("/api/dashboard/stock-details.xlsx")
+@require_auth
+def export_stock_details(user):
+    result = dashboard.__wrapped__(user).get_json()
+    references = result["references"]
+    article_ids = [row["id"] for row in references]
+    labels = []
+    if article_ids:
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT e.id_unique, e.numero_chariot::text, e.emplacement, e.quantite,
+                       e.etat_traitement, e.description_statut, e.date_entree, e.operateur_entree,
+                       e.date_impression, e.operateur_impression,
+                       a.projet, a.version, a.coiffe, a.ligne, a.reference
+                FROM etiquettes_unites e
+                JOIN articles_referentiel a ON a.id = e.article_id
+                WHERE e.statut = 'EN_STOCK' AND e.article_id = ANY(%s)
+                ORDER BY a.projet, a.reference, e.date_entree ASC NULLS LAST, e.id
+                """, (article_ids,)
+            )
+            labels = cur.fetchall()
+
+    workbook = Workbook()
+    summary = workbook.active
+    summary.title = "Stock par référence"
+    summary.append(["État", "Ligne", "Projet", "Version", "Coiffe", "Référence",
+                    "Pièces", "Chariots", "Pièces complètes", "Pièces incomplètes",
+                    "Pièces en cours", "Chariots complets", "Chariots incomplets",
+                    "Chariots en cours", "Seuil alerte", "Seuil critique"])
+    for row in references:
+        summary.append([row["status"], row["line"], row["project"], row["version"], row["coiffe"], row["reference"],
+                        row["stockPieces"], row["stockBox"], row["completePieces"], row["incompletePieces"],
+                        row["inProgressPieces"], row["completeBox"], row["incompleteBox"], row["inProgressBox"],
+                        row["thresholdAlert"], row["thresholdCritical"]])
+
+    detail = workbook.create_sheet("Chariots en stock")
+    detail.append(["ID unique", "N° chariot", "Emplacement", "Projet", "Version", "Coiffe", "Ligne", "Référence",
+                   "Quantité", "Statut", "Observation", "Entrée en stock", "Opérateur entrée",
+                   "Date impression", "Opérateur impression"])
+    status_labels = {"COMPLET": "Complet", "INCOMPLET": "Incomplet", "EN_COURS": "En cours de traitement"}
+    for row in labels:
+        detail.append([row["id_unique"], row["numero_chariot"], row["emplacement"], row["projet"], row["version"],
+                       row["coiffe"], row["ligne"], row["reference"], row["quantite"],
+                       status_labels.get(row["etat_traitement"], row["etat_traitement"]), row["description_statut"],
+                       format_datetime(row["date_entree"]) if row["date_entree"] else "",
+                       row["operateur_entree"], format_datetime(row["date_impression"]) if row["date_impression"] else "",
+                       row["operateur_impression"]])
+    for sheet in (summary, detail):
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+        sheet.row_dimensions[1].height = 26
+        for cell in sheet[1]:
+            cell.fill = PatternFill("solid", fgColor="0B6044")
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.alignment = Alignment(vertical="center")
+        for row in sheet.iter_rows(min_row=2):
+            for cell in row:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+        for column in sheet.columns:
+            sheet.column_dimensions[column[0].column_letter].width = min(45, max(14, max(len(str(cell.value or "")) for cell in column) + 2))
+    output = io.BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    response = send_file(output, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                         as_attachment=True, download_name="details-stock.xlsx")
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.get("/api/dashboard/stock-cell")
