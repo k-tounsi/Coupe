@@ -53,6 +53,28 @@ class PrintingTests(unittest.TestCase):
             self.assertAlmostEqual(float(height) / mm, 148, places=3)
         self.assertEqual(len(re.findall(rb"/Type\s*/Page\b", document)), pages)
 
+    def test_print_quantity_accepts_integers_up_to_1000(self):
+        for value in (1, 400, 401, 999, 1000, "1000"):
+            with self.subTest(value=value):
+                self.assertEqual(application.parse_print_quantity(value), int(value))
+
+    def test_print_quantity_rejects_invalid_values(self):
+        for value in (0, -1, 1001, "1001", 1000.5, True, None):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "1000"):
+                    application.parse_print_quantity(value)
+
+    def test_preview_accepts_1000_pieces(self):
+        with patch.object(application, "get_connection") as connection:
+            cursor = connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchone.return_value = self.article
+            response = self.client.post("/api/labels/preview", json={
+                "articleId": 7, "quantity": 1000,
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["complete"], 50)
+        self.assertEqual(response.get_json()["remainder"], 0)
+
     def test_direct_conversion_uses_exact_page_format_points(self):
         formats = (
             ("A4", 595, 842),

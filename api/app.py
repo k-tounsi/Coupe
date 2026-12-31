@@ -229,6 +229,8 @@ def init_db():
             )
             cur.execute(
                 """
+                ALTER TABLE etiquettes_unites ADD COLUMN IF NOT EXISTS recepteur_nom TEXT;
+                ALTER TABLE etiquettes_unites ADD COLUMN IF NOT EXISTS recepteur_matricule TEXT;
                 ALTER TABLE etiquettes_unites ADD COLUMN IF NOT EXISTS emplacement TEXT;
                 ALTER TABLE etiquettes_unites ADD COLUMN IF NOT EXISTS emplacement_bloque BOOLEAN NOT NULL DEFAULT FALSE;
                 DROP INDEX IF EXISTS idx_etiquettes_emplacement_occupe;
@@ -750,12 +752,12 @@ def scan_reference(user):
 def parse_print_quantity(value):
     if type(value) is int:
         quantity = value
-    elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,4}", value):
         quantity = int(value)
     else:
-        raise ValueError("La quantité totale doit être un entier de 1 à 400.")
-    if not 1 <= quantity <= 400:
-        raise ValueError("La quantité totale doit être un entier de 1 à 400.")
+        raise ValueError("La quantité totale doit être un entier de 1 à 1000.")
+    if not 1 <= quantity <= 1000:
+        raise ValueError("La quantité totale doit être un entier de 1 à 1000.")
     return quantity
 
 
@@ -1742,6 +1744,12 @@ def reprint_label(user, id_unique):
 def scan_history(user):
     limit = request.args.get("limit", "100")
     search = clean_text(request.args.get("search")).lower()
+    project = clean_text(request.args.get("project"))
+    date_from = clean_text(request.args.get("date_from"))
+    date_to = clean_text(request.args.get("date_to"))
+    action = clean_text(request.args.get("action")).upper()
+    if not valid_history_dates(date_from, date_to):
+        return jsonify({"error": "Période invalide."}), 400
     try:
         limit = min(max(int(limit), 1), 500)
     except (TypeError, ValueError):
@@ -1757,6 +1765,8 @@ def scan_history(user):
                        m.message,
                        m.date_heure,
                        m.operateur,
+                       e.recepteur_nom,
+                       e.recepteur_matricule,
                        e.etat_traitement,
                        COALESCE(e.description_statut, '') AS description_statut,
                        e.quantite,
@@ -1770,16 +1780,93 @@ def scan_history(user):
                     'ENTREE',
                     'SORTIE',
                     'CHANGEMENT_STATUT',
-                    'ERREUR_SCAN',
                     'AJUSTEMENT_STOCK'
                 )
                 AND POSITION(%s IN LOWER(COALESCE(m.id_unique, ''))) > 0
+                AND (%s = '' OR a.projet = %s)
+                AND (%s = '' OR m.type_action = %s)
+                AND (%s = '' OR m.date_heure::date >= NULLIF(%s, '')::date)
+                AND (%s = '' OR m.date_heure::date <= NULLIF(%s, '')::date)
                 ORDER BY m.date_heure DESC
                 LIMIT %s
                 """,
-                (search, limit),
+                (search, project, project, action, action, date_from, date_from,
+                 date_to, date_to, limit),
             )
             return jsonify(cur.fetchall())
+
+
+def valid_history_dates(date_from, date_to):
+    try:
+        if date_from:
+            datetime.strptime(date_from, "%Y-%m-%d")
+        if date_to:
+            datetime.strptime(date_to, "%Y-%m-%d")
+        return not (date_from and date_to and date_from > date_to)
+    except ValueError:
+        return False
+
+
+@app.get("/api/scans/history/export.xlsx")
+@require_auth
+def export_scan_history(user):
+    search = clean_text(request.args.get("search")).lower()
+    project = clean_text(request.args.get("project"))
+    date_from = clean_text(request.args.get("date_from"))
+    date_to = clean_text(request.args.get("date_to"))
+    action = clean_text(request.args.get("action")).upper()
+    actions = {"ALL", "ENTREE", "SORTIE", "CHANGEMENT_STATUT", "AJUSTEMENT_STOCK"}
+    if not valid_history_dates(date_from, date_to) or action not in actions:
+        return jsonify({"error": "Filtres invalides."}), 400
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT m.date_heure, m.type_action, m.id_unique, a.projet,
+                       a.reference, a.coiffe, e.quantite, e.etat_traitement,
+                       COALESCE(e.description_statut, '') AS description_statut,
+                       m.message, m.operateur, e.recepteur_nom, e.recepteur_matricule
+                FROM mouvements_logs m
+                LEFT JOIN etiquettes_unites e ON e.id = m.etiquette_id
+                LEFT JOIN articles_referentiel a ON a.id = e.article_id
+                WHERE m.type_action IN ('ENTREE', 'SORTIE', 'CHANGEMENT_STATUT', 'AJUSTEMENT_STOCK')
+                  AND POSITION(%s IN LOWER(COALESCE(m.id_unique, ''))) > 0
+                  AND (%s = '' OR a.projet = %s)
+                  AND (%s = 'ALL' OR m.type_action = %s)
+                  AND (%s = '' OR m.date_heure::date >= NULLIF(%s, '')::date)
+                  AND (%s = '' OR m.date_heure::date <= NULLIF(%s, '')::date)
+                ORDER BY m.date_heure DESC
+                """,
+                (search, project, project, action, action, date_from, date_from, date_to, date_to),
+            )
+            rows = cur.fetchall()
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Historique mouvements"
+    headers = ["Date / heure", "Action", "ID unique", "Projet", "Référence", "Coiffe",
+               "Quantité", "Statut", "Description", "Opérateur", "Récepteur", "Matricule récepteur"]
+    sheet.append(headers)
+    for row in rows:
+        action_labels = {"ENTREE": "Entrée", "SORTIE": "Sortie",
+                         "CHANGEMENT_STATUT": "Changement statut", "AJUSTEMENT_STOCK": "Ajustement"}
+        sheet.append([
+            format_datetime(row["date_heure"]), action_labels.get(row["type_action"], row["type_action"]),
+            row["id_unique"] or "", row["projet"] or "", row["reference"] or "", row["coiffe"] or "",
+            row["quantite"], row["etat_traitement"] or "", row["description_statut"] or row["message"] or "",
+            row["operateur"] or "", row["recepteur_nom"] or "", row["recepteur_matricule"] or "",
+        ])
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+    for column in sheet.columns:
+        width = min(max(max(len(str(cell.value or "")) for cell in column) + 2, 12), 48)
+        sheet.column_dimensions[column[0].column_letter].width = width
+    output = io.BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return send_file(output, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                     as_attachment=True, download_name="historique-entrees-sorties.xlsx")
 
 
 def normalize_stock_location(value):
@@ -1845,6 +1932,9 @@ def scan(user):
     processing_status = clean_text(data.get("processingStatus")).upper()
     status_description = clean_text(data.get("statusDescription"))
     location = normalize_stock_location(data.get("emplacement"))
+    receiver = data.get("receiver") or {}
+    receiver_name = clean_text(receiver.get("name")) if isinstance(receiver, dict) else ""
+    receiver_matricule = clean_text(receiver.get("matricule")) if isinstance(receiver, dict) else ""
     processing_status_labels = {
         "COMPLET": "Complet",
         "INCOMPLET": "Incomplet",
@@ -1889,6 +1979,21 @@ def scan(user):
                 return jsonify(
                     {"valid": False, "status": "INCONNU", "message": "Code-barres non reconnu par le système"}
                 ), 404
+
+            if mode == "SORTIE" and label["statut"] == "SORTIE":
+                result = {
+                    "valid": False,
+                    "status": "SORTIE",
+                    "message": f"Étiquette déjà sortie du stock le {format_datetime(label['date_sortie'])}",
+                    "emetteur": label.get("operateur_sortie") or "—",
+                    "recepteurNom": label.get("recepteur_nom") or "—",
+                    "recepteurMatricule": label.get("recepteur_matricule") or "—",
+                }
+                return jsonify(result), 409
+
+            if mode == "SORTIE" and (not receiver_name or not receiver_matricule
+                                     or len(receiver_name) > 150 or len(receiver_matricule) > 50):
+                return jsonify({"error": "Veuillez saisir le nom et le matricule du réceptionnaire."}), 400
 
             if mode == "ENTREE":
                 if label["statut"] == "IMPRIMEE":
@@ -2009,10 +2114,11 @@ def scan(user):
                         """
                         UPDATE etiquettes_unites
                         SET statut = 'SORTIE', date_sortie = %s, operateur_sortie = %s,
+                            recepteur_nom = %s, recepteur_matricule = %s,
                             emplacement = NULL, emplacement_bloque = FALSE
                         WHERE id = %s
                         """,
-                        (now, user["nom_complet"], label["id"]),
+                        (now, user["nom_complet"], receiver_name, receiver_matricule, label["id"]),
                     )
                     cur.execute(
                         """
@@ -2020,7 +2126,7 @@ def scan(user):
                             (etiquette_id, id_unique, type_action, message, operateur)
                         VALUES (%s, %s, 'SORTIE', %s, %s)
                         """,
-                        (label["id"], unique_id, "Sortie validée" + release_note, user["nom_complet"]),
+                        (label["id"], unique_id, f"Sortie validée - Réceptionnaire : {receiver_name} ({receiver_matricule})" + release_note, user["nom_complet"]),
                     )
                     processing_status = label.get("etat_traitement") or "EN_COURS"
                     processing_status_labels = {

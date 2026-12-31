@@ -6,6 +6,7 @@ let token = localStorage.getItem("tc_token");
 let currentUser = null;
 let printerModelName = "Kyocera 1060";
 let scanMode = "ENTREE";
+let stockExitReceiver = null;
 let selectedDashboardLine = "";
 let stockRefreshTimer = null;
 let stockEventsController = null;
@@ -26,6 +27,7 @@ const sectionRoutes = {
   detail: "/detail",
   print: "/impression",
   scan: "/stock-douchette",
+  history: "/historique-entrees-sorties",
   ecopacks: "/inventaire-ecopacks",
   locations: "/emplacements",
   admin: "/administration",
@@ -47,7 +49,9 @@ async function api(path, options = {}) {
     : null;
 
   if (!response.ok) {
-    throw new Error(body?.error || body?.message || `Erreur HTTP ${response.status}`);
+    const error = new Error(body?.error || body?.message || `Erreur HTTP ${response.status}`);
+    error.details = body || {};
+    throw error;
   }
   return body;
 }
@@ -94,7 +98,7 @@ function setSection(section) {
   if (currentUser?.role === "Magasinier") {
     section = "print";
   } else if (currentUser?.role === "Operateur_Coupe") {
-    if (!["print", "scan"].includes(section)) section = "scan";
+    if (!["print", "scan", "history"].includes(section)) section = "scan";
   } else if (section === "locations" && currentUser?.role !== "Administrateur") {
     section = "dashboard";
   }
@@ -111,17 +115,27 @@ function setSection(section) {
   });
   document.querySelectorAll(".nav-button").forEach((button) => {
     button.classList.toggle("active", button.dataset.section === section);
+    if (button.dataset.section === section) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
   });
   const titles = {
     dashboard: "Tableau de bord",
     detail: "Détail",
     print: "Impression d'étiquettes",
     scan: "Stock par douchette",
-    ecopacks: "Invenataire Coupe",
+    history: "Historique des entrées / sorties",
+    ecopacks: "Inventaire Coupe",
     locations: "Emplacements",
     admin: "Administration",
   };
   document.querySelector("#page-title").textContent = titles[section];
+  const activeButton = document.querySelector(".nav-button.active");
+  if (activeButton && window.matchMedia("(max-width: 900px)").matches) {
+    const nav = activeButton.parentElement;
+    nav.scrollLeft = activeButton.offsetLeft - (nav.clientWidth - activeButton.offsetWidth) / 2;
+  }
+  const activeIcon = activeButton?.querySelector(".ui-icon");
+  if (activeIcon) document.querySelector("#page-icon").replaceChildren(activeIcon.cloneNode(true));
   if (section === "dashboard") {
     selectedDashboardLine = "";
     dashboardFilters.version = "";
@@ -143,10 +157,10 @@ function setSection(section) {
   if (section === "admin") loadAdmin();
   if (section === "scan") {
     activeStockScanInput().focus();
-    loadScanHistory();
   } else {
     cancelPendingStockEntry();
   }
+  if (section === "history") loadScanHistory();
   if (section === "ecopacks") {
     loadEcopackHistory();
     if (ecopackActiveSession) {
@@ -229,6 +243,12 @@ async function initializeApp() {
 
   document.querySelector("#user-name").textContent = currentUser.nom;
   document.querySelector("#user-role").textContent = currentUser.role;
+  const displayName = currentUser.nom || currentUser.matricule || "Utilisateur";
+  document.querySelector("#sidebar-user-name").textContent = displayName;
+  document.querySelector("#sidebar-user-role").textContent =
+    currentUser.role === "Operateur_Coupe" ? "Opérateur Coupe" : currentUser.role;
+  document.querySelector("#sidebar-user-initials").textContent = displayName.trim()
+    .split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
   const staffRole = ["Operateur_Coupe", "Magasinier"].includes(currentUser.role);
   document.body.classList.toggle("staff-mobile-menu", staffRole);
   document.body.classList.toggle("magasinier-mobile-menu", currentUser.role === "Magasinier");
@@ -237,7 +257,7 @@ async function initializeApp() {
     if (currentUser.role === "Magasinier") {
       allowed = button.dataset.section === "print";
     } else if (currentUser.role === "Operateur_Coupe") {
-      allowed = button.dataset.section === "print" || button.dataset.section === "scan";
+      allowed = button.dataset.section === "print" || button.dataset.section === "scan" || button.dataset.section === "history";
     } else {
       allowed = !button.classList.contains("admin-only") || currentUser.role === "Administrateur";
     }
@@ -248,8 +268,6 @@ async function initializeApp() {
   } else {
     document.querySelector(".sidebar-guide")?.removeAttribute("hidden");
   }
-  const bulkStatusCard = document.querySelector("#bulk-status-import-card");
-  if (bulkStatusCard) bulkStatusCard.hidden = currentUser.role !== "Administrateur";
   pendingDashboardFilters = readSavedDashboardFilters();
   applySavedDashboardFilters();
   stopIdleTimer();
@@ -268,6 +286,8 @@ function logout() {
   document.body.classList.remove("dashboard-idle", "dashboard-immersive", "dashboard-menu-open");
   token = null;
   currentUser = null;
+  stockExitReceiver = null;
+  updateExitReceiverDisplay();
   localStorage.removeItem("tc_token");
   appShell.hidden = true;
   loginScreen.hidden = false;
@@ -1523,7 +1543,7 @@ quantityInput.addEventListener("invalid", (event) => {
   Swal.fire({
     icon: "warning",
     title: "Quantité obligatoire",
-    text: "Saisissez une quantité entière de 1 à 400.",
+    text: "Saisissez une quantité entière de 1 à 1000.",
     confirmButtonText: "D’accord",
     confirmButtonColor: "#15803d",
     returnFocus: false
@@ -1642,7 +1662,7 @@ chariotInput.addEventListener("input", () => {
   else chariotInput.value = lastChariot;
 });
 quantityInput.addEventListener("input", () => {
-  quantityInput.setCustomValidity(quantityInput.validity.rangeOverflow ? "La quantité totale ne peut pas dépasser 400." : "");
+  quantityInput.setCustomValidity(quantityInput.validity.rangeOverflow ? "La quantité totale ne peut pas dépasser 1000." : "");
   previewLabels();
 });
 
@@ -1682,10 +1702,25 @@ function setPrintConfirmMode(mode, direct) {
   }
 }
 
-async function loadPrintedLabels() {
-  try {
-    const rows = await api("/api/labels?limit=200");
-    document.querySelector("#printed-labels-list").innerHTML = rows.map((row) => `
+let printedLabelRows = [];
+let printedLabelsPage = 1;
+const PRINTED_LABELS_PAGE_SIZE = 12;
+
+function renderPrintedLabels() {
+  const tbody = document.querySelector("#printed-labels-list");
+  const query = document.querySelector("#printed-labels-search").value.trim().toLocaleLowerCase("fr");
+  const selectedProject = document.querySelector("#printed-labels-project").value;
+  const filteredRows = printedLabelRows.filter((row) => [
+    row.id_unique, row.projet, row.version, row.coiffe, row.reference, row.quantite,
+    row.format_impression, row.numero_chariot, row.operateur_impression, row.statut,
+    formatDateTime(row.date_impression),
+  ].some((value) => String(value ?? "").toLocaleLowerCase("fr").includes(query)) &&
+    (!selectedProject || row.projet === selectedProject));
+  const pageCount = Math.max(1, Math.ceil(filteredRows.length / PRINTED_LABELS_PAGE_SIZE));
+  printedLabelsPage = Math.min(printedLabelsPage, pageCount);
+  const start = (printedLabelsPage - 1) * PRINTED_LABELS_PAGE_SIZE;
+  const rows = filteredRows.slice(start, start + PRINTED_LABELS_PAGE_SIZE);
+  tbody.innerHTML = rows.map((row) => `
       <tr>
         <td><strong class="reference-code">${escapeHtml(row.id_unique)}</strong></td>
         <td>${formatDateTime(row.date_impression)}</td>
@@ -1699,17 +1734,52 @@ async function loadPrintedLabels() {
         <td>${escapeHtml(row.operateur_impression || "—")}</td>
         <td><span class="status ${row.statut === "SORTIE" ? "alerte" : "normal"}">${escapeHtml(row.statut)}</span></td>
         <td><div class="printed-label-actions">
-          <button class="small secondary" type="button" data-export-label-pdf="${escapeHtml(row.id_unique)}" title="Télécharger l'étiquette en PDF" aria-label="Télécharger le PDF de l'étiquette ${escapeHtml(row.id_unique)}">PDF</button>
           <button class="small" type="button" data-reprint="${escapeHtml(row.id_unique)}">Réimprimer</button>
         </div></td>
       </tr>
-    `).join("") || '<tr><td colspan="12">Aucune étiquette imprimée.</td></tr>';
+    `).join("") || '<tr><td colspan="12">Aucune étiquette trouvée.</td></tr>';
+  document.querySelector("#printed-labels-page-summary").textContent = filteredRows.length
+    ? `${start + 1}–${Math.min(start + PRINTED_LABELS_PAGE_SIZE, filteredRows.length)} sur ${filteredRows.length} étiquettes · page ${printedLabelsPage}/${pageCount}`
+    : "0 étiquette";
+  const controls = document.querySelector("#printed-labels-page-controls");
+  controls.innerHTML = pageCount > 1 ? `
+    <button type="button" class="secondary" data-printed-label-page="${printedLabelsPage - 1}" ${printedLabelsPage <= 1 ? "disabled" : ""}>Précédent</button>
+    <button type="button" class="secondary" data-printed-label-page="${printedLabelsPage + 1}" ${printedLabelsPage >= pageCount ? "disabled" : ""}>Suivant</button>
+  ` : "";
+}
+
+async function loadPrintedLabels() {
+  try {
+    printedLabelRows = await api("/api/labels?limit=500");
+    const projectSelect = document.querySelector("#printed-labels-project");
+    const previousProject = projectSelect.value;
+    const projects = [...new Set(printedLabelRows.map((row) => row.projet).filter(Boolean))]
+      .sort((left, right) => left.localeCompare(right, "fr", { numeric: true }));
+    projectSelect.innerHTML = '<option value="">Tous les projets</option>' + projects
+      .map((project) => `<option value="${escapeAttribute(project)}">${escapeHtml(project)}</option>`).join("");
+    if (projects.includes(previousProject)) projectSelect.value = previousProject;
+    printedLabelsPage = 1;
+    renderPrintedLabels();
   } catch (error) {
     showAlert(error.message, "error");
   }
 }
 
 document.querySelector("#labels-history-refresh").addEventListener("click", loadPrintedLabels);
+document.querySelector("#printed-labels-search").addEventListener("input", () => {
+  printedLabelsPage = 1;
+  renderPrintedLabels();
+});
+document.querySelector("#printed-labels-project").addEventListener("change", () => {
+  printedLabelsPage = 1;
+  renderPrintedLabels();
+});
+document.querySelector("#printed-labels-page-controls").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-printed-label-page]");
+  if (!button || button.disabled) return;
+  printedLabelsPage = Number(button.dataset.printedLabelPage);
+  renderPrintedLabels();
+});
 const printSubmit = printForm.querySelector('button[type="submit"]');
 const printPreviewButton = document.querySelector("#print-preview-pdf");
 const printDestinationButton = document.querySelector("#print-change-destination");
@@ -1847,7 +1917,7 @@ async function reprintLabel(labelId) {
 
 function previewLabels() {
   if (!selectedArticle || !quantityInput.validity.valid) {
-    showPrintStatus("En attente", selectedArticle ? "Saisissez une quantité entière de 1 à 400." : "Scannez une référence pour commencer.");
+    showPrintStatus("En attente", selectedArticle ? "Saisissez une quantité entière de 1 à 1000." : "Scannez une référence pour commencer.");
     return;
   }
   const cstd = selectedArticle.conditionnement_std;
@@ -2081,7 +2151,11 @@ async function downloadLabelPdf(response, filename) {
 
 document.querySelectorAll(".mode-button[data-mode]").forEach((button) => {
   button.addEventListener("click", () => {
-    if (scanMode !== button.dataset.mode) cancelPendingStockEntry();
+    if (scanMode !== button.dataset.mode) {
+      cancelPendingStockEntry();
+      stockExitReceiver = null;
+      updateExitReceiverDisplay();
+    }
     scanMode = button.dataset.mode;
     document.querySelectorAll(".mode-button[data-mode]").forEach((item) => {
       item.classList.toggle("active", item === button);
@@ -2330,15 +2404,83 @@ statusCommandInput.addEventListener("keydown", (event) => {
   }
 });
 
+function updateExitReceiverDisplay() {
+  const button = document.querySelector("#change-exit-receiver");
+  if (!button) return;
+  button.hidden = scanMode !== "SORTIE" || !stockExitReceiver;
+  button.textContent = stockExitReceiver
+    ? `Réceptionnaire : ${stockExitReceiver.name} · ${stockExitReceiver.matricule} — Modifier`
+    : "Modifier le réceptionnaire";
+}
+
+async function requestStockExitReceiver() {
+  const previous = stockExitReceiver;
+  const result = await Swal.fire({
+    icon: "question",
+    title: "Réceptionnaire du stock",
+    html: '<p>Veuillez saisir le nom et le matricule du réceptionnaire.</p>' +
+      '<input id="exit-receiver-name" class="swal2-input" placeholder="Nom complet" maxlength="150" autocomplete="off">' +
+      '<input id="exit-receiver-matricule" class="swal2-input" placeholder="Matricule" maxlength="50" autocomplete="off">',
+    showCancelButton: true,
+    confirmButtonText: "Confirmer",
+    cancelButtonText: "Annuler",
+    confirmButtonColor: "#15803d",
+    focusConfirm: false,
+    didOpen: () => {
+      Swal.getPopup().querySelector("#exit-receiver-name").value = previous?.name || "";
+      Swal.getPopup().querySelector("#exit-receiver-matricule").value = previous?.matricule || "";
+      Swal.getPopup().querySelector("#exit-receiver-name").focus();
+    },
+    preConfirm: () => {
+      const popup = Swal.getPopup();
+      const name = popup.querySelector("#exit-receiver-name").value.trim();
+      const matricule = popup.querySelector("#exit-receiver-matricule").value.trim();
+      if (!name || !matricule) {
+        Swal.showValidationMessage("Veuillez renseigner le nom et le matricule.");
+        return false;
+      }
+      return { name, matricule };
+    }
+  });
+  if (!result.isConfirmed) return false;
+  stockExitReceiver = result.value;
+  updateExitReceiverDisplay();
+  return true;
+}
+
+document.querySelector("#change-exit-receiver")?.addEventListener("click", async () => {
+  if (scanInProgress || scanMode !== "SORTIE") return;
+  scanInProgress = true;
+  try {
+    await requestStockExitReceiver();
+  } finally {
+    scanInProgress = false;
+    scanInput.focus();
+  }
+});
+
 async function processStockScan(code, mode, processingStatus, emplacement) {
   const scanUser = currentUser;
   try {
-    const body = { code, mode, emplacement };
-    if (processingStatus) body.processingStatus = processingStatus;
-    const result = await api("/api/scans", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+    if (scanUser !== currentUser || scanMode !== mode) return false;
+    const sendScan = () => {
+      const body = { code, mode, emplacement };
+      if (mode === "SORTIE" && stockExitReceiver) body.receiver = stockExitReceiver;
+      if (processingStatus) body.processingStatus = processingStatus;
+      return api("/api/scans", { method: "POST", body: JSON.stringify(body) });
+    };
+    let result;
+    try {
+      result = await sendScan();
+    } catch (error) {
+      if (mode === "SORTIE" && error.message.includes("réceptionnaire")) {
+        if (!await requestStockExitReceiver()) return false;
+        if (scanUser !== currentUser || scanMode !== mode) return false;
+        result = await sendScan();
+      } else {
+        throw error;
+      }
+    }
     if (scanUser !== currentUser || document.querySelector("#scan-section").hidden) return false;
     if (result.locationRequired) {
       if (scanMode !== "ENTREE" || scanInput.value.trim() !== code) return false;
@@ -2384,13 +2526,19 @@ async function processStockScan(code, mode, processingStatus, emplacement) {
           </button>` : ""}
       `;
     }
-    loadScanHistory();
     return true;
   } catch (error) {
+    if (error.details?.status === "SORTIE") {
+      const details = error.details;
+      const alertMessage = `${details.message}\nÉmetteur : ${details.emetteur || "—"}\nRécepteur : ${details.recepteurNom || "—"} (${details.recepteurMatricule || "—"})`;
+      setScanFeedback("error", details.message);
+      document.querySelector("#scanner-status-text").textContent = details.message;
+      await showAlert(alertMessage, "error");
+      return false;
+    }
     if (emplacement && !scanLocationStep.hidden) scanLocationInput.setAttribute("aria-invalid", "true");
     setScanFeedback("error", error.message);
     document.querySelector("#scanner-status-text").textContent = error.message;
-    loadScanHistory();
     return false;
   }
 }
@@ -2411,15 +2559,32 @@ async function loadScanHistory() {
   const tbody = document.querySelector("#scan-history-list");
   if (!tbody) return;
   const search = document.querySelector("#scan-history-search").value.trim();
+  const project = document.querySelector("#scan-history-project").value;
+  const dateFrom = document.querySelector("#scan-history-date-from").value;
+  const dateTo = document.querySelector("#scan-history-date-to").value;
   const requestId = ++scanHistoryRequestId;
   scanHistoryRows = [];
   tbody.innerHTML = '<tr><td colspan="10" class="scan-history-empty">Recherche en cours…</td></tr>';
   document.querySelector("#scan-history-count").textContent = "…";
   try {
-    const rows = await api(`/api/scans/history?limit=100&search=${encodeURIComponent(search)}`);
+    const params = new URLSearchParams({ limit: "500", search, project, date_from: dateFrom, date_to: dateTo });
+    const rows = await api(`/api/scans/history?${params}`);
     if (requestId !== scanHistoryRequestId ||
-        search !== document.querySelector("#scan-history-search").value.trim()) return;
+        search !== document.querySelector("#scan-history-search").value.trim() ||
+        project !== document.querySelector("#scan-history-project").value ||
+        dateFrom !== document.querySelector("#scan-history-date-from").value ||
+        dateTo !== document.querySelector("#scan-history-date-to").value) return;
     scanHistoryRows = rows;
+    const projectSelect = document.querySelector("#scan-history-project");
+    const selectedProject = projectSelect.value;
+    const projects = [...new Set([
+      ...[...projectSelect.options].map((option) => option.value).filter(Boolean),
+      ...rows.map((row) => row.projet).filter(Boolean),
+    ])]
+      .sort((left, right) => left.localeCompare(right, "fr", { numeric: true }));
+    projectSelect.innerHTML = '<option value="">Tous les projets</option>' + projects
+      .map((name) => `<option value="${escapeAttribute(name)}">${escapeHtml(name)}</option>`).join("");
+    if (projects.includes(selectedProject)) projectSelect.value = selectedProject;
     if (pendingHistoryEditCode && pendingHistoryEditCode === search.toUpperCase()) {
       pendingHistoryEditCode = "";
       const label = rows.find((row) => row.id_unique?.toUpperCase() === search.toUpperCase() &&
@@ -2450,44 +2615,45 @@ async function loadScanHistory() {
   }
 }
 
-document.querySelector("#download-status-template")?.addEventListener("click", async () => {
+document.querySelector("#scan-history-refresh")?.addEventListener("click", loadScanHistory);
+
+[
+  "#scan-history-project",
+  "#scan-history-date-from",
+  "#scan-history-date-to",
+].forEach((selector) => {
+  document.querySelector(selector).addEventListener("change", () => {
+    loadScanHistory();
+  });
+});
+
+document.querySelector("#scan-history-export")?.addEventListener("click", async () => {
+  const params = new URLSearchParams({
+    search: document.querySelector("#scan-history-search").value.trim(),
+    project: document.querySelector("#scan-history-project").value,
+    date_from: document.querySelector("#scan-history-date-from").value,
+    date_to: document.querySelector("#scan-history-date-to").value,
+    action: scanHistoryActionFilter,
+  });
   try {
-    const response = await fetch("/api/admin/labels/status-template.xlsx", {
+    const response = await fetch(`/api/scans/history/export.xlsx?${params}`, {
       headers: { "Authorization": `Bearer ${token}` },
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      throw new Error(body.error || "Modèle Excel impossible");
+      throw new Error(body.error || "Export Excel impossible");
     }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "modele-import-statuts.xlsx";
+    link.download = "historique-entrees-sorties.xlsx";
     link.click();
     URL.revokeObjectURL(url);
   } catch (error) {
     showAlert(error.message, "error");
   }
 });
-
-document.querySelector("#status-import-form")?.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const formData = new FormData(event.currentTarget);
-  try {
-    const result = await api("/api/admin/labels/status-import", {
-      method: "POST",
-      body: formData,
-    });
-    event.currentTarget.reset();
-    showToast(`${result.updated} statut(s) importé(s)${result.notFound?.length ? ` — ${result.notFound.length} ID inconnu(s)` : ""}`);
-    await loadScanHistory();
-  } catch (error) {
-    showAlert(error.message, "error");
-  }
-});
-
-document.querySelector("#scan-history-refresh")?.addEventListener("click", loadScanHistory);
 
 let scanHistoryRows = [];
 let scanHistoryActionFilter = "ALL";
@@ -2517,7 +2683,6 @@ function renderScanHistory() {
     ENTREE: ["Entrée", "entree"],
     SORTIE: ["Sortie", "sortie"],
     CHANGEMENT_STATUT: ["Changement statut", "statut"],
-    ERREUR_SCAN: ["Erreur scan", "erreur"],
     AJUSTEMENT_STOCK: ["Ajustement", "ajustement"],
   };
   const filteredRows = scanHistoryActionFilter === "ALL"
@@ -3307,7 +3472,8 @@ updateUserPasswordField();
 
 document.querySelector("#user-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const formData = new FormData(event.currentTarget);
+  const form = event.currentTarget;
+  const formData = new FormData(form);
   try {
     await api("/api/admin/users", {
       method: "POST",
@@ -3318,9 +3484,9 @@ document.querySelector("#user-form").addEventListener("submit", async (event) =>
         password: formData.get("password"),
       }),
     });
-    event.currentTarget.reset();
+    form.reset();
     updateUserPasswordField();
-    showToast("Utilisateur créé");
+    showAlert("Utilisateur créé avec succès.", "success");
     await loadUsers();
   } catch (error) {
     showAlert(error.message, "error");
@@ -3329,13 +3495,14 @@ document.querySelector("#user-form").addEventListener("submit", async (event) =>
 
 document.querySelector("#import-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const formData = new FormData(event.currentTarget);
+  const form = event.currentTarget;
+  const formData = new FormData(form);
   try {
     const result = await api("/api/admin/referentiel/import", {
       method: "POST",
       body: formData,
     });
-    event.currentTarget.reset();
+    form.reset();
     showToast(`${result.imported} ligne(s) importée(s) — ${result.labelsGenerated || 0} étiquette(s) générée(s)`);
     await loadReferentiel();
   } catch (error) {
@@ -3369,7 +3536,8 @@ async function downloadReferentiel(event) {
 
 document.querySelector("#adjustment-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const formData = new FormData(event.currentTarget);
+  const form = event.currentTarget;
+  const formData = new FormData(form);
   try {
     await api("/api/admin/stock-adjustments", {
       method: "POST",
@@ -3379,7 +3547,7 @@ document.querySelector("#adjustment-form").addEventListener("submit", async (eve
         reason: formData.get("reason"),
       }),
     });
-    event.currentTarget.reset();
+    form.reset();
     showToast("Ajustement enregistré");
   } catch (error) {
     showAlert(error.message, "error");
@@ -3500,7 +3668,8 @@ async function loadEcopackSession(sessionId) {
 
 document.querySelector("#ecopack-create-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const formData = new FormData(event.currentTarget);
+  const form = event.currentTarget;
+  const formData = new FormData(form);
   try {
     const session = await api("/api/ecopacks/sessions", {
       method: "POST",
@@ -3509,7 +3678,7 @@ document.querySelector("#ecopack-create-form").addEventListener("submit", async 
         destination: formData.get("destination"),
       }),
     });
-    event.currentTarget.reset();
+    form.reset();
     ecopackActiveSession = session;
     await loadEcopackSession(session.id);
     await loadEcopackHistory();
