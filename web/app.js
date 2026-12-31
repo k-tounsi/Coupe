@@ -793,7 +793,7 @@ document.addEventListener("fullscreenchange", () => {
 const stockCellStatuses = {
   COMPLET: { label: "Complet", style: "complete", quantity: "completePieces" },
   INCOMPLET: { label: "Incomplet", style: "incomplete", quantity: "incompletePieces" },
-  EN_COURS: { label: "En cours de traitement", style: "progress", quantity: "inProgressPieces" },
+  EN_COURS: { label: "Traitement", style: "progress", quantity: "inProgressPieces" },
 };
 
 function renderStockDashboard() {
