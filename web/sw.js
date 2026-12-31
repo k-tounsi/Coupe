@@ -1,9 +1,9 @@
-const CACHE_NAME = "stock-decoupe-atelier-10";
+const CACHE_NAME = "stock-decoupe-atelier-19";
 const APP_SHELL = [
   "/",
   "/index.html",
-  "/styles.css?v=atelier-10",
-  "/app.js?v=atelier-5",
+  "/styles.css?v=atelier-14",
+  "/app.js?v=atelier-14",
   "/sweetalert2.all.min.js",
   "/sage-logo.png",
   "/sage-favicon.png"

@@ -612,6 +612,7 @@ document.addEventListener("fullscreenchange", () => {
 const stockCellStatuses = {
   COMPLET: { label: "Complet", style: "complete", quantity: "completePieces" },
   INCOMPLET: { label: "Incomplet", style: "incomplete", quantity: "incompletePieces" },
+  EN_COURS: { label: "En cours de traitement", style: "progress", quantity: "inProgressPieces" },
 };
 
 function renderStockDashboard() {
@@ -640,11 +641,13 @@ function renderStockDashboard() {
         version: row.version,
         completePieces: 0,
         incompletePieces: 0,
+        inProgressPieces: 0,
       });
     }
     const cell = matrix.get(key);
     cell.completePieces += row.completePieces || 0;
     cell.incompletePieces += row.incompletePieces || 0;
+    cell.inProgressPieces += row.inProgressPieces || 0;
   });
   const matrixRows = [...matrix.values()];
   const versions = [...new Set(matrixRows.map((row) => row.version))]
@@ -753,7 +756,12 @@ function renderStockDetailRows(rows, { editable = false } = {}) {
       <td>${row.quantite.toLocaleString("fr-FR")}</td>
       <td>${formatDateTime(row.date_entree) || "—"}<small>${escapeHtml(row.operateur_entree || "")}</small></td>
       <td>${formatDateTime(row.date_impression) || "—"}<small>${escapeHtml(row.operateur_impression || "")}</small></td>
-      <td>${escapeHtml(row.description_statut || "—")}</td>
+      <td><span class="processing-status-badge ${row.etat_traitement === "COMPLET" ? "complet" : row.etat_traitement === "INCOMPLET" ? "incomplet" : "en-cours"}">${escapeHtml(row.etat_traitement === "COMPLET" ? "Complet" : row.etat_traitement === "INCOMPLET" ? "Incomplet" : "En cours de traitement")}</span></td>
+      <td>${row.etat_traitement === "EN_COURS" || !row.etat_traitement ? "En cours de traitement" + (row.description_statut ? `<small>${escapeHtml(row.description_statut)}</small>` : "") : escapeHtml(row.description_statut || "-")}</td>
+      <td><button type="button" class="secondary scan-history-edit"
+        data-change-status="${escapeAttribute(row.id_unique)}"
+        data-current-status="${escapeAttribute(row.etat_traitement || "EN_COURS")}"
+        data-description="${escapeAttribute(row.description_statut || "")}">Modifier le statut</button></td>
     </tr>
   `).join("");
 }
@@ -1099,6 +1107,13 @@ function locationMatchesSearch(key, stock, query, queryKey) {
       .some((value) => String(value ?? "").toUpperCase().includes(query)));
 }
 
+function locationStockState(stock) {
+  if (!stock.length) return "free";
+  if (stock.every((row) => (row.etat_traitement || "EN_COURS") === "EN_COURS")) return "progress";
+  const position = locationPosition(stock[0].emplacement || "");
+  return position?.state === "C" ? "complete" : position?.state === "I" ? "incomplete" : "occupied";
+}
+
 function applyLocationSectionSearch(group) {
   const query = group.querySelector(".location-section-search").value.trim().toUpperCase();
   let visible = 0;
@@ -1182,16 +1197,17 @@ function renderLocations() {
   function renderLocationButton(key, stock) {
     const occupied = stock.length > 0;
     const blocked = stock.some((row) => row.emplacement_bloque);
-    const position = occupied ? locationPosition(stock[0].emplacement) : null;
-    const state = occupied ? (position?.state === "C" ? "complete" : position?.state === "I" ? "incomplete" : "occupied") : "free";
-    const label = { free: "Libre", complete: "Complet", incomplete: "Incomplet", occupied: "Occupé" }[state];
+    const state = locationStockState(stock);
+    const label = { free: "Libre", complete: "Complet", incomplete: "Incomplet", progress: "En cours de traitement", occupied: "Occupé" }[state];
+    const mixedProgress = (state === "complete" || state === "incomplete") &&
+      stock.some((row) => (row.etat_traitement || "EN_COURS") === "EN_COURS");
     const matches = (!filter || filter === state || (filter === "occupied" && occupied)) && locationMatchesSearch(key, stock, query, queryKey);
     if (matches) matchCount++;
     const searchable = [key, ...stock.flatMap((row) => [row.emplacement, row.numero_chariot, row.reference, row.id_unique])]
       .filter(Boolean).join(" ").toUpperCase();
-    return `<button type="button" class="location-slot is-${state}${blocked ? " is-blocked" : ""}${matches ? "" : " is-muted"}"
-      data-location-key="${escapeHtml(key)}" data-search="${escapeAttribute(searchable)}" aria-haspopup="dialog" aria-label="${escapeHtml(key)}, ${blocked ? "Bloqué, " : ""}${label}"
-      ${matches ? "" : 'tabindex="-1"'}><strong>${escapeHtml(key)}</strong><small>${label}</small></button>`;
+    return `<button type="button" class="location-slot is-${state}${mixedProgress ? " has-progress" : ""}${blocked ? " is-blocked" : ""}${matches ? "" : " is-muted"}"
+      data-location-key="${escapeHtml(key)}" data-search="${escapeAttribute(searchable)}" aria-haspopup="dialog" aria-label="${escapeHtml(key)}, ${blocked ? "Bloqué, " : ""}${label}${mixedProgress ? ", contient aussi des chariots en cours de traitement" : ""}" title="${mixedProgress ? "Contient aussi des chariots en cours de traitement" : label}"
+      ${matches ? "" : 'tabindex="-1"'}><strong>${escapeHtml(key)}</strong><small>${label}</small>${mixedProgress ? '<small class="location-progress-label">+ En cours</small>' : ""}</button>`;
   }
 
   const compactResults = factory === "all";
@@ -1201,7 +1217,9 @@ function renderLocations() {
     const sections = filter === "free" ? [["free", "Libres"]]
       : filter === "complete" ? [["complete", "Complets"]]
       : filter === "incomplete" ? [["incomplete", "Incomplets"]]
-      : [["complete", "Complets"], ["incomplete", "Incomplets"], ["free", "Libres"]];
+      : filter === "progress" ? [["progress", "En cours de traitement"]]
+      : filter === "occupied" ? [["complete", "Complets"], ["incomplete", "Incomplets"], ["progress", "En cours de traitement"]]
+      : [["complete", "Complets"], ["incomplete", "Incomplets"], ["progress", "En cours de traitement"], ["free", "Libres"]];
     locationResults.innerHTML = factories.map((plant) => {
       const plantSections = sections.map(([state, title]) => {
         const keys = state === "free"
@@ -1210,8 +1228,7 @@ function renderLocations() {
           : [...occupiedLocations.keys()].filter((key) => key.startsWith(`${plant}-`));
         const buttons = keys.flatMap((key) => {
           const stock = occupiedLocations.get(key) || [];
-          const position = locationPosition(stock[0]?.emplacement || "");
-          const belongs = state === "free" ? !stock.length : position?.state === (state === "complete" ? "C" : "I");
+          const belongs = locationStockState(stock) === state;
           return belongs && locationMatchesSearch(key, stock, query, queryKey)
             ? [renderLocationButton(key, stock)] : [];
         });
@@ -2284,7 +2301,7 @@ function handleScanCommand(rawCode, source) {
     } else {
       document.querySelector("#entry-status-feedback").textContent =
         "Scannez COMPLET, INCOMPLET, EN COURS ou ANNULER.";
-      statusCommandInput.focus();
+      document.querySelector("#status-new-location").focus();
     }
     return true;
   }
@@ -2384,8 +2401,7 @@ const entryStatusCode = document.querySelector("#entry-status-code");
 let pendingEntryCode = "";
 let statusReturnFocus = scanInput;
 let statusUpdateInProgress = false;
-const statusCommandInput = document.querySelector("#status-command-input");
-let statusCommandTimer = null;
+const statusLocationInput = document.querySelector("#status-new-location");
 
 function openStatusChangeDialog(code, currentStatus, currentDescription = "", returnFocus = scanInput) {
   pendingEntryCode = code;
@@ -2397,7 +2413,7 @@ function openStatusChangeDialog(code, currentStatus, currentDescription = "", re
   entryStatusForm.elements.statusDescription.value = currentDescription || "";
   document.querySelector("#entry-status-feedback").textContent = "";
   entryStatusDialog.showModal();
-  statusCommandInput.focus();
+  entryStatusForm.querySelector('input[name="processingStatus"]:checked').focus();
 }
 
 document.querySelector("#entry-status-cancel").addEventListener("click", () => {
@@ -2410,7 +2426,6 @@ entryStatusDialog.addEventListener("cancel", (event) => {
 });
 
 entryStatusDialog.addEventListener("close", () => {
-  window.clearTimeout(statusCommandTimer);
   pendingEntryCode = "";
   scanCorrectionMode = false;
   statusReturnFocus.focus();
@@ -2425,38 +2440,19 @@ entryStatusForm.addEventListener("submit", async (event) => {
 
   const code = pendingEntryCode;
   const description = formData.get("statusDescription")?.trim() || "";
+  const location = formData.get("newLocation")?.trim() || "";
   statusUpdateInProgress = true;
   entryStatusForm.querySelectorAll("button").forEach((button) => button.disabled = true);
   try {
-    if (await changeProcessingStatus(code, processingStatus, description)) {
+    if (await changeProcessingStatus(code, processingStatus, description, location)) {
       entryStatusDialog.close("confirm");
     } else {
-      statusCommandInput.focus();
-      statusCommandInput.select();
+      statusLocationInput.focus();
+      statusLocationInput.select();
     }
   } finally {
     statusUpdateInProgress = false;
     entryStatusForm.querySelectorAll("button").forEach((button) => button.disabled = false);
-  }
-});
-
-statusCommandInput.addEventListener("input", () => {
-  window.clearTimeout(statusCommandTimer);
-  if (scanCommandCodes.has(statusCommandInput.value.trim().toUpperCase())) {
-    statusCommandTimer = window.setTimeout(
-      () => handleScanCommand(statusCommandInput.value.trim(), statusCommandInput), 200
-    );
-  }
-});
-
-statusCommandInput.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter") return;
-  event.preventDefault();
-  window.clearTimeout(statusCommandTimer);
-  if (!handleScanCommand(statusCommandInput.value.trim(), statusCommandInput)) {
-    document.querySelector("#entry-status-feedback").textContent =
-      "Scannez un code de commande de statut ou ANNULER.";
-    statusCommandInput.select();
   }
 });
 
@@ -2599,14 +2595,15 @@ async function processStockScan(code, mode, processingStatus, emplacement) {
   }
 }
 
-["#scanner-result-details", "#scan-history-list"].forEach((selector) => {
+["#scanner-result-details", "#scan-history-list", "#stock-cell-labels", "#location-detail-body"].forEach((selector) => {
   document.querySelector(selector).addEventListener("click", (event) => {
     const button = event.target.closest("[data-change-status]");
     if (!button) return;
     openStatusChangeDialog(
       button.dataset.changeStatus,
       button.dataset.currentStatus,
-      button.dataset.description
+      button.dataset.description,
+      button
     );
   });
 });
@@ -2684,6 +2681,10 @@ document.querySelector("#scan-history-refresh")?.addEventListener("click", loadS
 });
 
 document.querySelector("#scan-history-export")?.addEventListener("click", async () => {
+  if (scanHistoryActionFilter === "ERREUR_SCAN") {
+    showAlert("Les erreurs de scan sont exclues de l'export. Choisissez un autre filtre.", "info");
+    return;
+  }
   const params = new URLSearchParams({
     search: document.querySelector("#scan-history-search").value.trim(),
     project: document.querySelector("#scan-history-project").value,
@@ -2740,6 +2741,7 @@ function renderScanHistory() {
     SORTIE: ["Sortie", "sortie"],
     CHANGEMENT_STATUT: ["Changement statut", "statut"],
     AJUSTEMENT_STOCK: ["Ajustement", "ajustement"],
+    ERREUR_SCAN: ["Erreur scan", "erreur"],
   };
   const filteredRows = scanHistoryActionFilter === "ALL"
     ? scanHistoryRows
@@ -2806,11 +2808,11 @@ document.querySelectorAll("[data-history-action]").forEach((button) => {
   });
 });
 
-async function changeProcessingStatus(code, status, description) {
+async function changeProcessingStatus(code, status, description, location) {
   try {
     const result = await api(`/api/labels/${encodeURIComponent(code)}/processing-status`, {
       method: "PUT",
-      body: JSON.stringify({ status, description }),
+      body: JSON.stringify({ status, description, location }),
     });
     setScanFeedback("success", `Statut modifié : ${result.processingStatusLabel}`);
     document.querySelector("#scanner-status-text").textContent =
@@ -2824,6 +2826,10 @@ async function changeProcessingStatus(code, status, description) {
     const table = document.querySelector("#scanner-result-details .scanner-result-table");
     const changeButton = document.querySelector("#scanner-result-details [data-change-status]");
     if (table && changeButton?.dataset.changeStatus === code) {
+      if (result.location) {
+        const locationRow = [...table.querySelectorAll("tr")].find(row => row.firstElementChild?.textContent === "Emplacement");
+        if (locationRow) locationRow.lastElementChild.textContent = result.location;
+      }
       const badge = table.querySelector(".processing-status-badge");
       if (badge) {
         badge.textContent = result.processingStatusLabel;
@@ -2852,6 +2858,11 @@ async function changeProcessingStatus(code, status, description) {
       }
     }
     loadScanHistory();
+    if (document.querySelector("#stock-cell-dialog").open) {
+      document.querySelector("#stock-cell-dialog").close();
+      loadDashboard(selectedDashboardLine);
+    }
+    if (document.querySelector("#location-detail-dialog").open) loadLocations();
     return true;
   } catch (error) {
     setScanFeedback("error", error.message);

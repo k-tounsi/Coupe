@@ -1819,7 +1819,8 @@ def scan_history(user):
                     'ENTREE',
                     'SORTIE',
                     'CHANGEMENT_STATUT',
-                    'AJUSTEMENT_STOCK'
+                    'AJUSTEMENT_STOCK',
+                    'ERREUR_SCAN'
                 )
                 AND POSITION(%s IN LOWER(COALESCE(m.id_unique, ''))) > 0
                 AND (%s = '' OR a.projet = %s)
@@ -1854,9 +1855,11 @@ def export_scan_history(user):
     date_from = clean_text(request.args.get("date_from"))
     date_to = clean_text(request.args.get("date_to"))
     action = clean_text(request.args.get("action")).upper()
-    actions = {"ALL", "ENTREE", "SORTIE", "CHANGEMENT_STATUT", "AJUSTEMENT_STOCK"}
+    actions = {"ALL", "ENTREE", "SORTIE", "CHANGEMENT_STATUT", "AJUSTEMENT_STOCK", "ERREUR_SCAN"}
     if not valid_history_dates(date_from, date_to) or action not in actions:
         return jsonify({"error": "Filtres invalides."}), 400
+    if action == "ERREUR_SCAN":
+        return jsonify({"error": "Les erreurs de scan sont exclues de l'export."}), 400
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1889,7 +1892,8 @@ def export_scan_history(user):
     sheet.append(headers)
     for row in rows:
         action_labels = {"ENTREE": "Entrée", "SORTIE": "Sortie",
-                         "CHANGEMENT_STATUT": "Changement statut", "AJUSTEMENT_STOCK": "Ajustement"}
+                         "CHANGEMENT_STATUT": "Changement statut", "AJUSTEMENT_STOCK": "Ajustement",
+                         "ERREUR_SCAN": "Erreur scan"}
         sheet.append([
             format_datetime(row["date_heure"]), action_labels.get(row["type_action"], row["type_action"]),
             row["id_unique"] or "", row["projet"] or "", row["reference"] or "", row["coiffe"] or "",
@@ -1942,7 +1946,7 @@ def blocked_stock_location(location):
 def validate_stock_location_status(cur, location, status, exclude_id=None):
     factory, kind, place = location.split("-", 2)
     expected = {"C": "COMPLET", "I": "INCOMPLET"}[kind]
-    if status != expected:
+    if status not in (expected, "EN_COURS"):
         return f"L’emplacement {location} accepte uniquement les chariots {expected.lower()}s."
     # Serialize assignments to the same physical slot before checking its contents.
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{factory}-{place}",))
@@ -1951,7 +1955,7 @@ def validate_stock_location_status(cur, location, status, exclude_id=None):
         SELECT 1 FROM etiquettes_unites
         WHERE statut = 'EN_STOCK'
           AND UPPER(BTRIM(emplacement)) ~ %s
-          AND COALESCE(etat_traitement, 'EN_COURS') <> %s
+          AND COALESCE(etat_traitement, 'EN_COURS') NOT IN (%s, 'EN_COURS')
           AND (%s::bigint IS NULL OR id <> %s::bigint)
         LIMIT 1
         """,
@@ -2724,7 +2728,7 @@ def dashboard_stock_cell(user):
     coiffe = request.args.get("coiffe")
     version = request.args.get("version")
     status = request.args.get("status")
-    if coiffe is None or version is None or status not in ("COMPLET", "INCOMPLET"):
+    if coiffe is None or version is None or status not in ("COMPLET", "INCOMPLET", "EN_COURS"):
         return jsonify({"error": "Sélection de stock invalide."}), 400
 
     filters = []
@@ -2742,7 +2746,7 @@ def dashboard_stock_cell(user):
                 SELECT e.numero_chariot::text, e.emplacement, e.id_unique, e.quantite,
                        a.projet, a.reference, a.designation, a.ligne,
                        e.date_entree, e.operateur_entree, e.date_impression,
-                       e.operateur_impression, e.description_statut
+                       e.operateur_impression, e.description_statut, e.etat_traitement
                 FROM etiquettes_unites e
                 JOIN articles_referentiel a ON a.id = e.article_id
                 WHERE a.coiffe = %s AND a.version = %s
@@ -2764,7 +2768,7 @@ def stock_locations(user):
             """
             SELECT e.emplacement, e.emplacement_bloque, e.numero_chariot::text, e.id_unique, e.quantite,
                    e.date_entree, e.operateur_entree, e.date_impression, e.operateur_impression,
-                   e.description_statut, a.projet, a.reference, a.version, a.coiffe, a.ligne, a.designation
+                   e.description_statut, e.etat_traitement, a.projet, a.reference, a.version, a.coiffe, a.ligne, a.designation
             FROM etiquettes_unites e
             JOIN articles_referentiel a ON a.id = e.article_id
             WHERE e.statut = 'EN_STOCK' AND e.emplacement IS NOT NULL
@@ -3230,6 +3234,10 @@ def update_processing_status(user, id_unique):
     data = request.get_json(silent=True) or {}
     status = clean_text(data.get("status")).upper()
     description = clean_text(data.get("description"))
+    requested_location = clean_text(data.get("location"))
+    location = normalize_stock_location(requested_location) if requested_location else None
+    if requested_location and not location:
+        return jsonify({"error": STOCK_LOCATION_FORMAT_ERROR}), 400
     labels = {
         "COMPLET": "Complet",
         "INCOMPLET": "Incomplet",
@@ -3242,7 +3250,7 @@ def update_processing_status(user, id_unique):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT e.id, e.etat_traitement, e.emplacement, e.statut
+                SELECT e.id, e.etat_traitement, e.emplacement, e.statut, e.emplacement_bloque
                 FROM etiquettes_unites e
                 WHERE e.id_unique = %s
                 FOR UPDATE
@@ -3253,25 +3261,35 @@ def update_processing_status(user, id_unique):
             if not label:
                 return jsonify({"error": "Étiquette introuvable"}), 404
 
-            if label["statut"] == "EN_STOCK" and label["emplacement"]:
+            if location and label["statut"] != "EN_STOCK":
+                return jsonify({"error": "Seul un chariot en stock peut changer d'emplacement."}), 409
+            if location and label["emplacement_bloque"]:
+                return jsonify({"error": "L'emplacement actuel est bloqué."}), 409
+            effective_location = location or label["emplacement"]
+            if label["statut"] == "EN_STOCK" and effective_location:
                 location_error = validate_stock_location_status(
-                    cur, label["emplacement"], status, label["id"]
+                    cur, effective_location, status, label["id"]
                 )
                 if location_error:
                     return jsonify({"error": location_error}), 409
+                if location and stock_location_is_blocked(cur, location):
+                    return blocked_stock_location(location)
 
             cur.execute(
                 """
                 UPDATE etiquettes_unites
                 SET etat_traitement = %s,
-                    description_statut = %s
+                    description_statut = %s,
+                    emplacement = %s
                 WHERE id = %s
                 """,
-                (status, description, label["id"]),
+                (status, description, effective_location, label["id"]),
             )
             message = f"Statut modifié : {labels[status]}"
             if description:
                 message += f" — {description}"
+            if location and location != label["emplacement"]:
+                message += f" - Emplacement : {label['emplacement'] or 'non renseigné'} vers {location}"
             cur.execute(
                 """
                 INSERT INTO mouvements_logs
@@ -3285,6 +3303,7 @@ def update_processing_status(user, id_unique):
         "processingStatus": status,
         "processingStatusLabel": labels[status],
         "statusDescription": description,
+        "location": effective_location,
     })
 
 

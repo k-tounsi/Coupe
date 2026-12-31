@@ -14,7 +14,7 @@
     <link rel="icon" type="image/png" href="/sage-favicon.png" />
     <link rel="apple-touch-icon" href="/sage-favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=atelier-10" />
+    <link rel="stylesheet" href="/styles.css?v=atelier-14" />
   </head>
   <body>
     <main id="login-screen" class="login-screen">
@@ -475,6 +475,10 @@
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></svg>
                     <span>Statuts</span>
                   </button>
+                  <button type="button" class="history-filter-button history-filter-erreur" data-history-action="ERREUR_SCAN">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 21h20L12 3zM12 9v5m0 3v.1"/></svg>
+                    <span>Erreurs scan</span>
+                  </button>
                 </div>
                 <span id="scan-history-count" class="scan-history-count">0 transaction</span>
               </div>
@@ -653,6 +657,7 @@
                   <option value="occupied">Occupés</option>
                   <option value="complete">Complets</option>
                   <option value="incomplete">Incomplets</option>
+                  <option value="progress">En cours de traitement uniquement</option>
                 </select>
               </label>
               <button id="location-refresh" class="secondary" type="button">Actualiser</button>
@@ -1044,7 +1049,9 @@
               <th scope="col">Pièces</th>
               <th scope="col">Entrée en stock</th>
               <th scope="col">Impression</th>
+              <th scope="col">Statut</th>
               <th scope="col">Observation</th>
+              <th scope="col">Action</th>
             </tr>
           </thead>
           <tbody id="location-detail-body"></tbody>
@@ -1074,7 +1081,9 @@
               <th scope="col">Pièces</th>
               <th scope="col">Entrée en stock</th>
               <th scope="col">Impression</th>
+              <th scope="col">Statut</th>
               <th scope="col">Observation</th>
+              <th scope="col">Action</th>
             </tr>
           </thead>
           <tbody id="stock-cell-labels"></tbody>
@@ -1145,10 +1154,10 @@
           <textarea name="statusDescription" rows="3" maxlength="300"
                     placeholder="Ajoutez une précision sur le statut..."></textarea>
         </label>
-        <label class="entry-status-description" for="status-command-input">
-          Commande douchette
-          <input id="status-command-input" autocomplete="off" spellcheck="false"
-                 placeholder="Scanner COMPLET, INCOMPLET, EN COURS ou ANNULER" />
+        <label class="entry-status-description" for="status-new-location">
+          <span>Nouvel emplacement <small>(facultatif)</small></span>
+          <input id="status-new-location" name="newLocation" autocomplete="off" spellcheck="false" placeholder="Scanner ou saisir l'emplacement, ex. U1-C-B1" />
+          <small>À renseigner si le chariot change d'emplacement.</small>
         </label>
         <p id="entry-status-feedback" role="status" aria-live="polite"></p>
         <div class="entry-status-actions">
@@ -1194,6 +1203,6 @@
 
     <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
     <script src="/sweetalert2.all.min.js"></script>
-    <script src="/app.js?v=atelier-5"></script>
+    <script src="/app.js?v=atelier-14"></script>
   </body>
 </html>
