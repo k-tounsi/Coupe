@@ -16,6 +16,8 @@ let idleTimer = null;
 let pendingDashboardFilters = null;
 let dashboardFilters = { project: "", version: "", coiffe: "", reference: "" };
 let detailPage = 1;
+let detailStatusFilter = "ALL";
+let detailReferencesPage = 1;
 const DETAIL_PAGE_SIZE = 8;
 const IDLE_DELAY = 5000;
 const SESSION_PRINTER_KEY = "tc_session_printer_id";
@@ -152,7 +154,10 @@ function setSection(section) {
   } else {
     stopStockRefresh();
   }
-  if (section === "detail") loadDashboard(selectedDashboardLine);
+  if (section === "detail") {
+    loadDashboard(selectedDashboardLine);
+    startStockRefresh(() => loadDashboard(selectedDashboardLine));
+  }
   if (section === "print") loadPrintSection();
   if (section === "admin") loadAdmin();
   if (section === "scan") {
@@ -304,7 +309,11 @@ function logout() {
 document.querySelector("#logout-button").addEventListener("click", logout);
 
 document.querySelectorAll(".nav-button").forEach((button) => {
-  button.addEventListener("click", () => setSection(button.dataset.section));
+  button.addEventListener("click", (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    setSection(button.dataset.section);
+  });
 });
 
 async function loadDashboard(line = "") {
@@ -472,9 +481,10 @@ function renderDashboard() {
     <article class="kpi accent-red"><span class="kpi-icon">!</span><div><span>Chariots incomplets</span><strong>${result.kpis.incompleteBoxes.toLocaleString("fr-FR")}</strong><small>À compléter ou vérifier</small></div></article>
     <article class="kpi accent-blue"><span class="kpi-icon">◷</span><div><span>Chariots en cours</span><strong>${result.kpis.inProgressBoxes.toLocaleString("fr-FR")}</strong><small>Traitement en cours</small></div></article>
     <article class="kpi accent-red"><span class="kpi-icon">⚠</span><div><span>Références critiques</span><strong>${result.kpis.criticalReferences}</strong><small>Stock sous le seuil minimum</small></div></article>
-    <article class="kpi accent-purple"><span class="kpi-icon">⇄</span><div><span>Mouvements du jour</span><strong>${result.kpis.entriesToday + result.kpis.exitsToday}</strong><small>${result.kpis.entriesToday} entrées · ${result.kpis.exitsToday} sorties</small></div></article>
+    <article class="kpi accent-purple"><span class="kpi-icon">⇄</span><div><span>Mouvements du jour</span><strong>${result.kpis.entriesToday + result.kpis.exitsToday}</strong><small>Tous projets · ${result.kpis.entriesToday} entrées · ${result.kpis.exitsToday} sorties</small></div></article>
   `;
   document.querySelector("#detail-kpis").innerHTML = kpiMarkup;
+  renderDetailOverview(rows, kpis);
 
       document.querySelector("#detail-line-tabs").innerHTML =
       `<button class="tab ${!selectedDashboardLine ? "active" : ""}" type="button" data-line="">Toutes les lignes</button>` +
@@ -485,9 +495,151 @@ function renderDashboard() {
     renderDetailTable(result.references);
     renderStockDashboard();
     renderDetailDistribution(result.references);
+    if (document.querySelector("#detail-references-dialog").open) renderDetailReferencesDialog();
 }
 
+function filterDetailTableRows(rows) {
+  if (detailStatusFilter === "ZERO") return rows.filter(row => row.stockPieces === 0);
+  if (detailStatusFilter === "ALL") return rows;
+  return rows.filter(row => row.status === detailStatusFilter);
+}
+
+function renderDetailOverview(rows, kpis) {
+  const critical = rows.filter(row => row.status === "CRITIQUE");
+  const alerts = rows.filter(row => row.status === "ALERTE");
+  const zero = rows.filter(row => row.stockPieces === 0);
+  const normal = rows.filter(row => row.status === "NORMAL");
+  const total = rows.length;
+  const number = value => Number(value).toLocaleString("fr-FR");
+  const context = [dashboardFilters.project || "Tous les projets", dashboardFilters.version, dashboardFilters.coiffe, dashboardFilters.reference].filter(Boolean).join(" · ");
+  const cards = [
+    ["ALL", "Références suivies", total, "Vue complète"],
+    ["ZERO", "Sans stock", zero.length, "Quantité disponible à zéro"],
+    ["CRITIQUE", "Critiques", critical.length, "Seuil critique atteint"],
+    ["ALERTE", "En alerte", alerts.length, "Seuil d’alerte atteint"],
+    ["NORMAL", "Stock normal", normal.length, "Au-dessus du seuil d’alerte"],
+  ];
+  document.querySelector("#detail-overview").innerHTML = `
+    <div class="detail-overview-header">
+      <div><span class="detail-overview-eyebrow">PILOTAGE DU STOCK</span>
+        <h2>La situation en un coup d’œil</h2>
+        <p>Analyse des références selon les filtres sélectionnés</p>
+        <span class="detail-overview-context">${escapeHtml(context)}</span>
+      </div>
+      <div class="detail-overview-total"><span>PIÈCES EN STOCK</span><strong>${number(kpis.pieces)}</strong><small>${number(kpis.boxes)} chariot(s)</small></div>
+    </div>
+    <div class="detail-overview-cards">${cards.map(([key, label, count, description]) => `
+      <button type="button" class="detail-overview-card is-${key.toLowerCase()}${detailStatusFilter === key ? " active" : ""}" data-detail-status="${key}" aria-pressed="${detailStatusFilter === key}">
+        <span>${label}</span><strong>${number(count)}</strong><small>${description}</small>
+      </button>`).join("")}</div>
+    <p class="detail-overview-note">Sélectionnez un indicateur pour afficher la liste des références.</p>`;
+
+  const priority = [...critical, ...alerts].sort((a, b) =>
+    (a.status === b.status ? 0 : a.status === "CRITIQUE" ? -1 : 1) ||
+    a.stockPieces - b.stockPieces || String(a.reference).localeCompare(String(b.reference), "fr")
+  ).slice(0, 5);
+  document.querySelector("#detail-priorities").innerHTML = `
+    <div class="detail-panel-heading"><div><span>À SURVEILLER</span><h2>Priorités de stock</h2></div><strong>${number(critical.length + alerts.length)}</strong></div>
+    <p>Références critiques puis en alerte, classées par quantité croissante.</p>
+    <div class="detail-priority-list">${priority.map(row => `
+      <button type="button" class="detail-priority-row" data-priority-id="${escapeAttribute(row.id)}">
+        <span><strong>${escapeHtml(row.reference)}</strong><small>${escapeHtml([row.project, row.coiffe].filter(Boolean).join(" · "))}</small></span>
+        <span class="detail-priority-value"><strong>${number(row.stockPieces)} pièces</strong><small>Seuil alerte ${number(row.thresholdAlert)}</small></span>
+        <i class="${row.status === "CRITIQUE" ? "critical" : "warning"}"></i>
+      </button>`).join("") || '<p class="detail-empty">Aucune référence en alerte pour cette sélection.</p>'}</div>`;
+
+  const composition = [
+    ["Complets", kpis.completeBoxes, "complete"],
+    ["Incomplets", kpis.incompleteBoxes, "incomplete"],
+    ["En cours", kpis.inProgressBoxes, "progress"],
+  ];
+  document.querySelector("#detail-composition").innerHTML = `
+    <div class="detail-panel-heading"><div><span>ÉTAT DES CHARIOTS</span><h2>Composition du stock</h2></div><strong>${number(kpis.boxes)}</strong></div>
+    <p>Répartition des chariots pour les filtres sélectionnés.</p>
+    <div class="detail-composition-bar" aria-hidden="true">${composition.map(([, count, style]) => `<i class="is-${style}" style="width:${kpis.boxes ? count / kpis.boxes * 100 : 0}%"></i>`).join("")}</div>
+    <div class="detail-composition-list">${composition.map(([label, count, style]) => `<div><span><i class="is-${style}"></i>${label}</span><strong>${number(count)}</strong><small>${kpis.boxes ? Math.round(count / kpis.boxes * 100) : 0} %</small></div>`).join("")}</div>`;
+  const lineTotals = new Map();
+  rows.forEach(row => {
+    const line = row.line || "Non renseignée";
+    lineTotals.set(line, (lineTotals.get(line) || 0) + row.stockPieces);
+  });
+  const lines = [...lineTotals.entries()].filter(([, pieces]) => pieces > 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "fr"));
+  const shown = lines.slice(0, 5);
+  if (lines.length > 5) shown.push(["Autres lignes", lines.slice(5).reduce((sum, [, pieces]) => sum + pieces, 0)]);
+  const maxPieces = Math.max(0, ...shown.map(([, pieces]) => pieces));
+  document.querySelector("#detail-line-chart").innerHTML = `
+    <div class="detail-panel-heading"><div><span>RÉPARTITION</span><h2>Pièces par ligne</h2></div><strong>${number(kpis.pieces)}</strong></div>
+    <p>Quantités en stock selon les filtres sélectionnés.</p>
+    <div class="detail-line-bars">${shown.map(([line, pieces]) => `
+      <div class="detail-line-row"><div><strong>${escapeHtml(line)}</strong><span>${number(pieces)} pièces · ${kpis.pieces ? Math.round(pieces / kpis.pieces * 100) : 0} %</span></div>
+      <div class="detail-line-track"><i style="width:${maxPieces ? pieces / maxPieces * 100 : 0}%"></i></div></div>`).join("") || '<p class="detail-empty">Aucune pièce en stock pour cette sélection.</p>'}</div>`;
+}
+
+document.querySelector("#detail-overview").addEventListener("click", event => {
+  const button = event.target.closest("[data-detail-status]");
+  if (!button) return;
+  detailStatusFilter = button.dataset.detailStatus;
+  detailPage = 1;
+  detailReferencesPage = 1;
+  document.querySelector("#detail-references-search").value = "";
+  renderDashboard();
+  renderDetailReferencesDialog();
+  document.querySelector("#detail-references-dialog").showModal();
+});
+
+function renderDetailReferencesDialog() {
+  const titles = { ALL: "Références suivies", ZERO: "Références sans stock", CRITIQUE: "Références critiques", ALERTE: "Références en alerte", NORMAL: "Références en stock normal" };
+  const query = document.querySelector("#detail-references-search").value.trim().toLocaleLowerCase("fr");
+  const rows = filterDetailTableRows(filteredDashboardRows()).filter(row =>
+    [row.reference, row.project, row.version, row.coiffe, row.line].some(value =>
+      String(value ?? "").toLocaleLowerCase("fr").includes(query)));
+  const pages = Math.max(1, Math.ceil(rows.length / 20));
+  detailReferencesPage = Math.min(detailReferencesPage, pages);
+  const start = (detailReferencesPage - 1) * 20;
+  const end = Math.min(start + 20, rows.length);
+  document.querySelector("#detail-references-title").textContent = titles[detailStatusFilter];
+  document.querySelector("#detail-references-context").textContent = "Résultats selon les filtres de la page.";
+  document.querySelector("#detail-references-count").textContent = `${rows.length.toLocaleString("fr-FR")} référence(s)`;
+  document.querySelector("#detail-references-list").innerHTML = rows.slice(start, end).map(row => `
+    <tr><td><span class="status ${escapeAttribute(row.status.toLowerCase())}">${escapeHtml(row.status)}</span></td>
+      <td><strong>${escapeHtml(row.reference)}</strong></td><td>${escapeHtml(row.project)}</td><td>${escapeHtml(row.version)}</td>
+      <td>${escapeHtml(row.coiffe)}</td><td>${escapeHtml(row.line)}</td><td>${Number(row.stockPieces).toLocaleString("fr-FR")}</td>
+      <td>${Number(row.thresholdAlert).toLocaleString("fr-FR")}</td><td>${Number(row.thresholdCritical).toLocaleString("fr-FR")}</td></tr>`).join("") ||
+    '<tr><td colspan="9">Aucune référence pour cette sélection.</td></tr>';
+  document.querySelector("#detail-references-page-summary").textContent = rows.length ? `${start + 1}–${end} sur ${rows.length}` : "Aucun résultat";
+  document.querySelector("#detail-references-page-controls").innerHTML = `
+    <button type="button" data-reference-page="${detailReferencesPage - 1}" ${detailReferencesPage <= 1 ? "disabled" : ""}>Précédent</button>
+    <span>Page ${detailReferencesPage} / ${pages}</span>
+    <button type="button" data-reference-page="${detailReferencesPage + 1}" ${detailReferencesPage >= pages ? "disabled" : ""}>Suivant</button>`;
+}
+document.querySelector("#detail-references-search").addEventListener("input", () => {
+  detailReferencesPage = 1;
+  renderDetailReferencesDialog();
+});
+document.querySelector("#detail-references-page-controls").addEventListener("click", event => {
+  const button = event.target.closest("[data-reference-page]");
+  if (!button || button.disabled) return;
+  detailReferencesPage = Number(button.dataset.referencePage);
+  renderDetailReferencesDialog();
+});
+
+document.querySelector("#detail-priorities").addEventListener("click", event => {
+  const button = event.target.closest("[data-priority-id]");
+  if (!button || !dashboardSource) return;
+  const row = dashboardSource.references.find(item => String(item.id) === button.dataset.priorityId);
+  if (!row) return;
+  dashboardFilters = { project: row.project || "", version: row.version || "", coiffe: row.coiffe || "", reference: row.reference || "" };
+  detailStatusFilter = "ALL";
+  detailPage = 1;
+  populateDashboardFilters();
+  saveDashboardFilters();
+  renderDashboard();
+  document.querySelector(".detail-stock-card").scrollIntoView({ behavior: "smooth", block: "start" });
+});
+
 function renderDetailTable(rows) {
+  rows = filterDetailTableRows(rows);
   const pageCount = Math.max(1, Math.ceil(rows.length / DETAIL_PAGE_SIZE));
   detailPage = Math.min(detailPage, pageCount);
   const start = (detailPage - 1) * DETAIL_PAGE_SIZE;
@@ -501,8 +653,10 @@ function renderDetailTable(rows) {
         <td>${escapeHtml(row.reference)}</td>
         <td><strong>${row.stockPieces}</strong></td>
         <td>${row.stockBox}</td>
+        <td>${Number(row.thresholdAlert).toLocaleString("fr-FR")}</td>
+        <td>${Number(row.thresholdCritical).toLocaleString("fr-FR")}</td>
       </tr>
-    `).join("") || '<tr><td colspan="7">Aucun stock à afficher.</td></tr>';
+    `).join("") || '<tr><td colspan="9">Aucune référence pour cette sélection.</td></tr>';
   const end = Math.min(start + DETAIL_PAGE_SIZE, rows.length);
   document.querySelector("#detail-page-summary").textContent =
     rows.length ? `Affichage de ${start + 1} à ${end} sur ${rows.length} références` : "Aucune référence";
@@ -523,9 +677,11 @@ function renderDetailDistribution(rows) {
   const normalEnd = total ? counts.NORMAL / total * 100 : 0;
   const alertEnd = normalEnd + (total ? counts.ALERTE / total * 100 : 0);
   document.querySelector("#detail-status-donut").style.background =
-    `conic-gradient(#16a34a 0 ${normalEnd}%, #f59e0b ${normalEnd}% ${alertEnd}%, #dc2626 ${alertEnd}% 100%)`;
+    total ? `conic-gradient(#16a34a 0 ${normalEnd}%, #f59e0b ${normalEnd}% ${alertEnd}%, #dc2626 ${alertEnd}% 100%)` : "#e8eeeb";
   document.querySelector("#detail-status-donut").innerHTML =
     `<strong>${total.toLocaleString("fr-FR")}</strong><small>Total</small>`;
+  document.querySelector("#detail-status-donut").setAttribute("aria-label",
+    `${total} références : ${counts.NORMAL} normales, ${counts.ALERTE} en alerte, ${counts.CRITIQUE} critiques`);
   document.querySelector("#detail-status-legend").innerHTML = [
     ["NORMAL", "Stock OK", "#16a34a"],
     ["ALERTE", "Stock faible", "#f59e0b"],
@@ -539,14 +695,13 @@ function renderDetailDistribution(rows) {
   `).join("");
   const healthIcon = document.querySelector(".detail-health-card .health-icon");
   const healthMessage = document.querySelector("#detail-health-message");
-  if (counts.CRITIQUE) {
+  if (counts.CRITIQUE || counts.ALERTE) {
     healthIcon.textContent = "!";
     healthIcon.classList.add("warning");
-    healthMessage.textContent = `${counts.CRITIQUE} référence(s) critique(s) à traiter`;
-  } else if (counts.ALERTE) {
-    healthIcon.textContent = "⚠";
-    healthIcon.classList.add("warning");
-    healthMessage.textContent = `${counts.ALERTE} référence(s) en alerte`;
+    healthMessage.textContent = [
+      counts.CRITIQUE ? `${counts.CRITIQUE} référence(s) critique(s)` : "",
+      counts.ALERTE ? `${counts.ALERTE} référence(s) au seuil d'alerte` : "",
+    ].filter(Boolean).join(" · ");
   } else {
     healthIcon.textContent = "✓";
     healthIcon.classList.remove("warning");
@@ -568,6 +723,8 @@ document.querySelectorAll(".detail-filters select").forEach((select) => {
 
 document.querySelector("#reset-detail-filters").addEventListener("click", () => {
   dashboardFilters = { project: "", version: "", coiffe: "", reference: "" };
+  detailStatusFilter = "ALL";
+  detailPage = 1;
   saveDashboardFilters();
   populateDashboardFilters();
   renderDashboard();
